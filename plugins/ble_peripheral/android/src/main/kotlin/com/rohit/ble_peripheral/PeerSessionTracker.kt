@@ -33,6 +33,7 @@ internal data class PeerConnectionUpdate(
     val snapshot: PeerSnapshot? = null,
     val connectionChanged: Boolean = false,
     val shouldCreateBond: Boolean = false,
+    val rejectedBecauseBusy: Boolean = false,
 )
 
 internal data class PeerDisconnectUpdate(
@@ -48,6 +49,9 @@ internal data class PeerBondUpdate(
     val snapshot: PeerSnapshot? = null,
     val pairingFailed: Boolean = false,
     val stateChanged: Boolean = false,
+    /** The session ended while its link was live, so report that link as lost. */
+    val linkLost: Boolean = false,
+    val subscriptionsToClear: Set<String> = emptySet(),
 )
 
 internal data class PeerSubscriptionUpdate(
@@ -80,19 +84,30 @@ internal class PeerSessionTracker {
     private var nextGeneration = 0L
     private var session: PeerSession? = null
 
+    // Live links that arrived while no peer was wanted. Android reports every
+    // LE link to a GATT server, including the phone's own accessories.
+    private val ignoredLinks = HashSet<String>()
+
     /**
      * Accepts the first peer, or a reconnect from that peer. A different peer
-     * is rejected until the active session has finished or been cleared.
+     * is rejected until the active session has finished or been cleared. A new
+     * session is only opened when [acceptNewPeer] is set.
      */
     @Synchronized
     fun onLinkConnected(
         address: String,
         observedBondState: PeerBondState,
+        acceptNewPeer: Boolean = true,
     ): PeerConnectionUpdate {
         val current = session
-        if (current != null && current.address != address) {
+        if (current?.address != address && !acceptNewPeer) {
+            ignoredLinks.add(address)
             return PeerConnectionUpdate(accepted = false)
         }
+        if (current != null && current.address != address) {
+            return PeerConnectionUpdate(accepted = false, rejectedBecauseBusy = true)
+        }
+        ignoredLinks.remove(address)
 
         val peer = current ?: PeerSession(
             address = address,
@@ -136,6 +151,22 @@ internal class PeerSessionTracker {
         )
     }
 
+    /**
+     * Opens a session for a link that was ignored earlier and has now used our
+     * GATT service. Android does not repeat the connected callback for a link
+     * that was already up, so this is the only sign that it is an opponent.
+     * Returns null if the link was not ignored or no peer can be accepted.
+     */
+    @Synchronized
+    fun claimIgnoredLink(
+        address: String,
+        observedBondState: PeerBondState,
+        acceptNewPeer: Boolean,
+    ): PeerConnectionUpdate? {
+        if (!acceptNewPeer || session != null || address !in ignoredLinks) return null
+        return onLinkConnected(address, observedBondState)
+    }
+
     @Synchronized
     fun markBondRequested(address: String, generation: Long): Boolean {
         val peer = currentPeer(address, generation) ?: return false
@@ -144,6 +175,27 @@ internal class PeerSessionTracker {
         }
         peer.bondRequested = true
         return true
+    }
+
+    /**
+     * Handles createBond() returning false. That also happens when bonding is
+     * already running or complete, so [observedBondState] decides the outcome.
+     * Returns the resulting state, or null if the session is no longer current.
+     * NONE means pairing did not start and may be requested again.
+     */
+    @Synchronized
+    fun onBondRequestNotStarted(
+        address: String,
+        generation: Long,
+        observedBondState: PeerBondState,
+    ): PeerBondState? {
+        val peer = currentPeer(address, generation) ?: return null
+        // A broadcast handled in the meantime is newer than the failed request.
+        if (peer.bondState == PeerBondState.NONE) {
+            peer.bondState = observedBondState
+        }
+        peer.bondRequested = peer.bondState == PeerBondState.BONDING
+        return peer.bondState
     }
 
     /** Records the system bond broadcast for the current peer only. */
@@ -208,6 +260,9 @@ internal class PeerSessionTracker {
                     snapshot = snapshot,
                     pairingFailed = pairingFailed,
                     stateChanged = pairingFailed || previousState != PeerBondState.NONE,
+                    linkLost = pairingFailed && snapshot.linkConnected,
+                    subscriptionsToClear =
+                        if (pairingFailed) snapshot.subscriptions else emptySet(),
                 )
             }
         }
@@ -229,6 +284,7 @@ internal class PeerSessionTracker {
         address: String,
         keepBondedPeerForReconnect: Boolean,
     ): PeerDisconnectUpdate {
+        ignoredLinks.remove(address)
         val peer = session
         if (peer == null || peer.address != address) {
             return PeerDisconnectUpdate(accepted = false)
