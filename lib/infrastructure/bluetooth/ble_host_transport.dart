@@ -38,8 +38,13 @@ class BleHostTransport implements BleTransport {
   }
 
   final BlePeripheralManager _peripheral;
-  final StreamController<BleMessage> _messagesController =
-      StreamController<BleMessage>.broadcast();
+
+  // Claim a handshake buffered during pairing only once someone listens here;
+  // releasing it earlier would drop it on this broadcast stream.
+  late final StreamController<BleMessage> _messagesController =
+      StreamController<BleMessage>.broadcast(
+        onListen: _peripheral.deliverEarlyHandshake,
+      );
   StreamSubscription<BleMessage>? _incomingMessageSubscription;
   StreamSubscription<String>? _clientDisconnectedSubscription;
 

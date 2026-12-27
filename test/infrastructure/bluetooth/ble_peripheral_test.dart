@@ -2,8 +2,10 @@ import 'dart:typed_data';
 
 import 'package:ble_peripheral/ble_peripheral.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
+import 'package:btchess/infrastructure/bluetooth/ble_host_transport.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_peripheral.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_setup.dart';
+import 'package:btchess/infrastructure/bluetooth/connection_manager.dart' as cm;
 import 'package:btchess/infrastructure/bluetooth/message_codec.dart';
 import 'package:btchess/infrastructure/bluetooth/message_models.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -75,6 +77,7 @@ void main() {
       BleConstants.stateNotifyCharacteristicUuid,
       isSubscribed: true,
     );
+    manager.deliverEarlyHandshake();
 
     expect(
       await received,
@@ -92,6 +95,138 @@ void main() {
           .having((message) => message.role, 'role', handshake.role)
           .having((message) => message.hostColor, 'host color', handshake.hostColor),
     );
+  });
+
+  group('host handshake through the real transport', () {
+    late cm.ConnectionManager connection;
+    late List<BleHostTransport> transports;
+    late List<Object> errors;
+    late List<HandshakeMessage> forwarded;
+
+    WriteRequestResult? sendHello(String peer, int messageId) =>
+        peripheral.emitWrite(
+          peer,
+          BleConstants.controlCharacteristicUuid,
+          const MessageCodec().encode(
+            HandshakeMessage(
+              messageId: messageId,
+              protocolVersion: BleConstants.protocolVersion,
+              role: BleConstants.roleClient,
+            ),
+          ),
+        );
+
+    void subscribe(String peer) => peripheral.emitSubscription(
+      peer,
+      BleConstants.stateNotifyCharacteristicUuid,
+      isSubscribed: true,
+    );
+
+    setUp(() {
+      connection = cm.ConnectionManager();
+      transports = [];
+      errors = [];
+      forwarded = [];
+      manager.messages.listen((message) {
+        if (message is HandshakeMessage) forwarded.add(message);
+      });
+      // Mirrors BluetoothController: the transport is only created once the
+      // asynchronous client-connected event is delivered.
+      manager.clientConnected.listen((_) async {
+        final transport = BleHostTransport(manager);
+        transports.add(transport);
+        try {
+          await connection.setupConnection(
+            transport,
+            handshakeTimeout: const Duration(milliseconds: 300),
+          );
+        } catch (error) {
+          errors.add(error);
+        }
+      });
+    });
+
+    tearDown(() async {
+      await connection.dispose();
+      for (final transport in transports) {
+        await transport.disconnect();
+      }
+    });
+
+    test('completes when the handshake arrives before readiness', () async {
+      expect(sendHello('peer-1', 1)?.status, 0);
+      subscribe('peer-1');
+      await _settle();
+
+      expect(errors, isEmpty);
+      expect(connection.isConnected, isTrue);
+      expect(forwarded.map((m) => m.messageId), [1]);
+    });
+
+    test('completes when the handshake arrives after readiness', () async {
+      subscribe('peer-1');
+      await _settle();
+      expect(sendHello('peer-1', 1)?.status, 0);
+      await _settle();
+
+      expect(errors, isEmpty);
+      expect(connection.isConnected, isTrue);
+      expect(forwarded.map((m) => m.messageId), [1]);
+    });
+
+    test('completes while a previous transport is still subscribed', () async {
+      sendHello('peer-1', 1);
+      subscribe('peer-1');
+      await _settle();
+      expect(connection.isConnected, isTrue);
+
+      peripheral.emitConnection('peer-1', isConnected: false);
+      await _settle();
+      expect(connection.isConnected, isFalse);
+
+      await manager.startAdvertising('pairing-test');
+      sendHello('peer-2', 2);
+      subscribe('peer-2');
+      await _settle();
+
+      expect(errors, isEmpty);
+      expect(connection.isConnected, isTrue);
+      expect(forwarded.map((m) => m.messageId), [1, 2]);
+    });
+
+    test('discards the handshake when the link drops during setup', () async {
+      sendHello('peer-1', 1);
+      peripheral.emitConnection('peer-1', isConnected: false);
+      peripheral.emitConnection('peer-1', isConnected: true);
+      // The fresh handshake must be accepted in place of the stale one.
+      expect(sendHello('peer-1', 2)?.status, 0);
+      subscribe('peer-1');
+      await _settle();
+
+      expect(connection.isConnected, isTrue);
+      expect(forwarded.map((m) => m.messageId), [2]);
+    });
+
+    test('discards the handshake when a ready peer disconnects', () async {
+      sendHello('peer-1', 1);
+      subscribe('peer-1');
+      peripheral.emitConnection('peer-1', isConnected: false);
+      await _settle();
+
+      expect(forwarded, isEmpty);
+      expect(connection.isConnected, isFalse);
+    });
+
+    test('discards the handshake when setup is cancelled', () async {
+      sendHello('peer-1', 1);
+      await manager.stopAdvertising();
+      await manager.startAdvertising('pairing-test');
+      subscribe('peer-1');
+      await _settle();
+
+      expect(forwarded, isEmpty);
+      expect(connection.isConnected, isFalse);
+    });
   });
 
   test('keeps a pairing attempt alive across a bonding disconnect', () async {
@@ -167,6 +302,8 @@ void main() {
 }
 
 Future<void> _flushEvents() => Future<void>.delayed(Duration.zero);
+
+Future<void> _settle() => Future<void>.delayed(const Duration(milliseconds: 50));
 
 class _FakePeripheral extends BlePeripheralInterface {
   bool advertising = false;
