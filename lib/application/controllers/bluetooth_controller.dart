@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter_riverpod/legacy.dart' show StateNotifier;
 import '../../core/constants/error_codes.dart';
+import '../../core/errors/ble_exception.dart';
 import '../../core/utils/logger.dart';
 import '../../core/utils/user_error_formatter.dart';
 import '../../domain/enums/game_end_reason.dart';
@@ -67,6 +68,19 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   int? _activeConnectionAttemptId;
   int _latestHostSetupAttemptId = 0;
   int _hostSetupSessionGeneration = 0;
+
+  // Identifies the latest join. Unlike the active attempt, which is cleared as
+  // soon as its phase stream closes, it only changes when a join is superseded.
+  int _joinGeneration = 0;
+
+  // From the start of a join until it succeeds, the attempt's phases decide the
+  // connection status. ConnectionManager reports its own error and cleanup as
+  // late asynchronous events, which must not replace the join's outcome.
+  bool _joinOwnsStatus = false;
+
+  // Cleanup of a failed join. It resets the shared ConnectionManager, so a new
+  // connection must not start before it is done.
+  Future<void>? _joinCleanup;
 
   void _init() {
     // Listen to infrastructure connection state changes
@@ -197,6 +211,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
         }
       }
 
+      await _joinCleanup;
+      _joinOwnsStatus = false;
       state = state.copyWith(
         isHost: true,
         connectionStatus: BleConnectionStatus.connecting,
@@ -305,7 +321,11 @@ class BluetoothController extends StateNotifier<BluetoothState> {
 
   // Connects to a discovered host device and begins the handshake
   Future<void> joinGame(BleDeviceInfo device) async {
+    final generation = ++_joinGeneration;
+    bool superseded() => generation != _joinGeneration;
+    _joinOwnsStatus = true;
     await _cancelActiveConnectionAttempt();
+    if (superseded()) return;
 
     BleConnectionAttempt? attempt;
     try {
@@ -316,7 +336,10 @@ class BluetoothController extends StateNotifier<BluetoothState> {
         clearError: true,
       );
 
+      await _joinCleanup;
+      if (superseded()) return;
       await stopScanning();
+      if (superseded()) return;
 
       final connectionAttempt = _bluetoothService.startConnectionAttempt(
         device,
@@ -337,14 +360,18 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       );
 
       final connection = await connectionAttempt.connection;
-      if (!_isCurrentConnectionAttempt(connectionAttempt)) return;
+      if (superseded()) return;
 
       connectionAttempt.reportPhase(BleSetupPhase.handshaking);
       await _connectionManager.setupConnection(
         connection,
         handshakeTimeout: connectionAttempt.remaining,
       );
-      if (!_isCurrentConnectionAttempt(connectionAttempt)) return;
+      if (superseded()) return;
+      if (!connectionAttempt.isActive) {
+        // The setup deadline fired just as the handshake completed.
+        throw const BleDisconnectedException('Bluetooth setup already ended');
+      }
 
       // Read host color from handshake and propagate to state
       final hostColorCode = _connectionManager.receivedHostColor;
@@ -352,29 +379,40 @@ class BluetoothController extends StateNotifier<BluetoothState> {
           ? PieceColor.black
           : PieceColor.white;
       state = state.copyWith(hostColor: hostColor);
+      _joinOwnsStatus = false;
       connectionAttempt.complete();
     } catch (e) {
-      final currentAttempt = attempt;
-      if (currentAttempt == null ||
-          !_isCurrentConnectionAttempt(currentAttempt) ||
-          currentAttempt.isCancelled) {
-        return;
+      // Whoever superseded this join also takes care of the connection.
+      if (superseded()) return;
+
+      if (attempt == null) {
+        state = state.copyWith(
+          connectionStatus: BleConnectionStatus.error,
+          lastError: UserErrorFormatter.formatError(
+            e,
+            context: 'Failed to join game',
+          ),
+          clearConnectedDevice: true,
+        );
+      } else {
+        // Reports the error through the phase stream; does nothing if the
+        // attempt has already failed with a more specific reason.
+        attempt.fail(e, reason: _safeSetupFailureReason(e));
       }
 
-      if (currentAttempt.phase != BleSetupPhase.failed) {
-        currentAttempt.fail(e, reason: _safeSetupFailureReason(e));
-      }
-
-      // Clean up transport/connection on failure
-      try {
-        await _connectionManager.disconnect();
-      } catch (_) {}
+      final cleanup = _disconnectAfterFailedJoin();
+      _joinCleanup = cleanup;
+      await cleanup;
+      if (identical(_joinCleanup, cleanup)) _joinCleanup = null;
     }
   }
 
-  bool _isCurrentConnectionAttempt(BleConnectionAttempt attempt) {
-    return identical(_activeConnectionAttempt, attempt) &&
-        _activeConnectionAttemptId == attempt.id;
+  Future<void> _disconnectAfterFailedJoin() async {
+    try {
+      await _connectionManager.disconnect();
+    } catch (_) {
+      // The transport may already be gone.
+    }
   }
 
   Future<void> _cancelActiveConnectionAttempt() async {
@@ -551,6 +589,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     final keepRematchDeclined =
         preserveRematchDeclined && state.rematchDeclined;
 
+    _joinGeneration++;
     try {
       await _cancelActiveConnectionAttempt();
       await stopAdvertising();
@@ -849,7 +888,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   }
 
   void _onConnectionStateChanged(cm.ConnectionState connState) {
-    if (!mounted) return;
+    if (!mounted || _joinOwnsStatus) return;
 
     final previousStatus = state.connectionStatus;
     final newStatus = connState.toBleStatus();
@@ -1274,6 +1313,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   @override
   void dispose() {
     _hostSetupSessionGeneration++;
+    _joinGeneration++;
     _connectionStateSubscription?.cancel();
     _messageSubscription?.cancel();
     _deviceScanSubscription?.cancel();

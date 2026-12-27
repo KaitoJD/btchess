@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:btchess/application/controllers/bluetooth_controller.dart';
 import 'package:btchess/application/controllers/game_controller.dart';
+import 'package:btchess/application/controllers/lobby_controller.dart';
+import 'package:btchess/application/states/bluetooth_state.dart';
+import 'package:btchess/application/states/lobby_state.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
 import 'package:btchess/core/errors/ble_exception.dart';
 import 'package:btchess/core/utils/user_error_formatter.dart';
@@ -9,6 +12,8 @@ import 'package:btchess/domain/services/chess_service.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_setup.dart';
 import 'package:btchess/infrastructure/bluetooth/bluetooth_service.dart';
 import 'package:btchess/infrastructure/bluetooth/connection_manager.dart' as cm;
+import 'package:btchess/infrastructure/bluetooth/message_codec.dart';
+import 'package:btchess/infrastructure/bluetooth/message_models.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart' as fbp;
 // The fake replaces the plugin's platform layer, which it does not re-export.
 // ignore: depend_on_referenced_packages
@@ -401,6 +406,188 @@ void main() {
       expect(event.reason, isNot(contains('Forget')));
       expect(event.reason, anyOf('setup deadline elapsed', 'setup timed out'));
     });
+
+    group('join outcome', () {
+      late cm.ConnectionManager manager;
+      late GameController gameController;
+      late BluetoothController controller;
+      late LobbyController lobby;
+
+      void create(BluetoothService service) {
+        manager = cm.ConnectionManager();
+        gameController = GameController(chessService: const ChessService());
+        controller = BluetoothController(
+          bluetoothService: service,
+          connectionManager: manager,
+          gameController: gameController,
+          checkPermissions: () async => true,
+        );
+        lobby = LobbyController(
+          bluetoothController: controller,
+          gameController: gameController,
+          bluetoothStateNotifier: controller,
+        );
+      }
+
+      Future<void> join() => lobby.joinGame(device: info, playerName: 'Guest');
+
+      // Lets every queued stream event arrive.
+      Future<void> settle() =>
+          Future<void>.delayed(const Duration(milliseconds: 20));
+
+      Future<void> until(bool Function() condition) async {
+        while (!condition()) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }
+
+      void expectFailed(Object message) {
+        expect(controller.state.connectionStatus, BleConnectionStatus.error);
+        expect(controller.state.lastError, message);
+        expect(controller.state.connectedDevice, isNull);
+        expect(lobby.state.status, LobbyStatus.error);
+        expect(manager.state, cm.ConnectionState.disconnected);
+      }
+
+      setUp(() => create(createService()));
+
+      tearDown(() {
+        lobby.dispose();
+        controller.dispose();
+        gameController.dispose();
+      });
+
+      test('rejected pairing ends as an error', () async {
+        link.onConnect = () async {
+          link.setConnected(true);
+          link.bond.add(fbp.BluetoothBondState.bonding);
+          Timer(
+            const Duration(milliseconds: 40),
+            () => link.bond.add(fbp.BluetoothBondState.none),
+          );
+        };
+
+        await join();
+        await settle();
+
+        expectFailed(
+          'Bluetooth pairing was cancelled or rejected. Please retry.',
+        );
+      });
+
+      test('a rejected handshake ends as an error', () async {
+        link.onHandshake = () =>
+            link.replyToHandshake(version: BleConstants.protocolVersion + 1);
+
+        await join();
+        await settle();
+
+        expectFailed(UserErrorFormatter.genericErrorMessage);
+      });
+
+      test('the setup deadline during a handshake is cleaned up', () async {
+        create(createService(setup: const Duration(milliseconds: 700)));
+        link.onHandshake = () {};
+
+        await join();
+        await settle();
+
+        expect(link.handshakes, 1);
+        expectFailed('Bluetooth pairing timed out. Please retry.');
+      });
+
+      test('leaving during a handshake is not an error', () async {
+        link.onHandshake = () {};
+        final joining = join();
+        await until(() => link.handshakes == 1);
+
+        await lobby.leaveLobby();
+        await joining;
+        await settle();
+
+        expect(
+          controller.state.connectionStatus,
+          BleConnectionStatus.disconnected,
+        );
+        expect(controller.state.lastError, isNull);
+        expect(lobby.state.status, LobbyStatus.idle);
+        expect(manager.state, cm.ConnectionState.disconnected);
+      });
+
+      // Fails the handshake while the cleanup's device.disconnect() hangs.
+      Future<(Future<void>, Completer<void>)> failWithSlowCleanup() async {
+        final release = Completer<void>();
+        link.onHandshake = () =>
+            link.replyToHandshake(version: BleConstants.protocolVersion + 1);
+        link.onDisconnect = () async {
+          await release.future;
+          link.setConnected(false);
+        };
+        final joining = join();
+        await until(() => lobby.state.status == LobbyStatus.error);
+        return (joining, release);
+      }
+
+      test('a scan started during cleanup is not interrupted', () async {
+        final (joining, release) = await failWithSlowCleanup();
+        platform.onScan = () {};
+        lobby.reset();
+        await controller.startScanning();
+
+        release.complete();
+        await joining;
+        await settle();
+
+        expect(controller.state.connectionStatus, BleConnectionStatus.scanning);
+        expect(controller.state.lastError, isNull);
+        await controller.stopScanning();
+      });
+
+      test('a retry during cleanup connects and later disconnects', () async {
+        final (joining, release) = await failWithSlowCleanup();
+        lobby.reset();
+        link.onHandshake = link.replyToHandshake;
+        final retry = join();
+        await settle();
+        expect(link.connectCalls, 1);
+
+        release.complete();
+        await joining;
+        await retry;
+        await settle();
+
+        expect(controller.state.connectionStatus, BleConnectionStatus.connected);
+        expect(controller.state.connectedDevice, info);
+        expect(lobby.state.status, LobbyStatus.ready);
+        expect(manager.isConnected, isTrue);
+
+        link.setConnected(false);
+        await settle();
+        expect(
+          controller.state.connectionStatus,
+          BleConnectionStatus.disconnected,
+        );
+      });
+
+      test('leaving while a retry waits does not connect', () async {
+        final (joining, release) = await failWithSlowCleanup();
+        lobby.reset();
+        final retry = join();
+        await settle();
+        final leaving = lobby.leaveLobby();
+
+        release.complete();
+        await Future.wait([joining, retry, leaving]);
+        await settle();
+
+        expect(link.connectCalls, 1);
+        expect(
+          controller.state.connectionStatus,
+          BleConnectionStatus.disconnected,
+        );
+        expect(controller.state.lastError, isNull);
+      });
+    });
   });
 }
 
@@ -418,6 +605,11 @@ final class _FakePlatform extends FlutterBluePlusPlatform {
 
   @override
   Stream<BmScanResponse> get onScanResponse => _scan.stream;
+
+  @override
+  Future<BmBluetoothAdapterState> getAdapterState(
+    BmBluetoothAdapterStateRequest request,
+  ) async => BmBluetoothAdapterState(adapterState: BmAdapterStateEnum.on);
 
   @override
   Future<bool> startScan(BmScanSettings request) async {
@@ -460,6 +652,8 @@ class _FakeDevice {
   _FakeDevice() {
     onConnect = () async => setConnected(true);
     onDiscover = chessServices;
+    onDisconnect = () async => setConnected(false);
+    onHandshake = replyToHandshake;
     when(() => device.remoteId).thenReturn(const DeviceIdentifier(_oldId));
     when(() => device.platformName).thenReturn(_lobby);
     when(() => device.isConnected).thenAnswer((_) => _connected);
@@ -467,7 +661,7 @@ class _FakeDevice {
     when(() => device.bondState).thenAnswer((_) => bond.stream);
     when(() => device.requestMtu(any())).thenAnswer((_) async => 247);
     when(() => device.clearGattCache()).thenAnswer((_) async {});
-    when(() => device.disconnect()).thenAnswer((_) async => setConnected(false));
+    when(() => device.disconnect()).thenAnswer((_) => onDisconnect());
     when(() => device.discoverServices()).thenAnswer((_) async => onDiscover());
     when(
       () => device.connect(
@@ -488,6 +682,24 @@ class _FakeDevice {
   int connectCalls = 0;
   late Future<void> Function() onConnect;
   late List<fbp.BluetoothService> Function() onDiscover;
+  late Future<void> Function() onDisconnect;
+
+  // Runs when the client sends its first message, the handshake.
+  late void Function() onHandshake;
+  int handshakes = 0;
+  final _incoming = StreamController<List<int>>.broadcast();
+
+  void replyToHandshake({int version = BleConstants.protocolVersion}) =>
+      _incoming.add(
+        const MessageCodec().encode(
+          HandshakeMessage(
+            messageId: 1,
+            protocolVersion: version,
+            role: BleConstants.roleHost,
+            hostColor: 0x02,
+          ),
+        ),
+      );
 
   // ignore: avoid_positional_boolean_parameters
   void setConnected(bool connected) {
@@ -517,7 +729,15 @@ class _FakeDevice {
       ).thenAnswer((_) async => true);
       when(
         () => characteristic.onValueReceived,
-      ).thenAnswer((_) => const Stream.empty());
+      ).thenAnswer(
+        (_) => uuid == BleConstants.stateNotifyCharacteristicUuid
+            ? _incoming.stream
+            : const Stream.empty(),
+      );
+      when(() => characteristic.write(any())).thenAnswer((_) async {
+        handshakes++;
+        onHandshake();
+      });
       return characteristic;
     }).toList();
     when(() => service.uuid).thenReturn(Guid(BleConstants.serviceUuid));
@@ -528,5 +748,6 @@ class _FakeDevice {
   void dispose() {
     unawaited(bond.close());
     unawaited(_link.close());
+    unawaited(_incoming.close());
   }
 }
