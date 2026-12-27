@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import '../../core/constants/ble_constants.dart';
 import '../../core/constants/timing_constants.dart';
@@ -21,6 +22,41 @@ class BleDeviceInfo {
   final String name;
   final int rssi;
   final BluetoothDevice device;
+}
+
+/// Durations of one central-side setup attempt. Tests use shorter ones.
+class BleSetupTimings {
+  const BleSetupTimings({
+    this.setup = const Duration(
+      milliseconds: TimingConstants.connectionSetupTimeoutMs,
+    ),
+    this.firstLink = const Duration(
+      milliseconds: TimingConstants.connectionRecoveryBudgetMs,
+    ),
+    this.pairingReconnect = const Duration(
+      milliseconds: TimingConstants.pairingReconnectTimeoutMs,
+    ),
+    this.pairingObservation = const Duration(
+      milliseconds: TimingConstants.pairingObservationDelayMs,
+    ),
+    this.retryDelay = const Duration(
+      milliseconds: TimingConstants.connectionRetryDelayMs,
+    ),
+    this.rescanTimeout = const Duration(
+      milliseconds: TimingConstants.staleHandleRescanTimeoutMs,
+    ),
+    this.rescanSettle = const Duration(
+      milliseconds: TimingConstants.staleHandleRescanSettleMs,
+    ),
+  });
+
+  final Duration setup;
+  final Duration firstLink;
+  final Duration pairingReconnect;
+  final Duration pairingObservation;
+  final Duration retryDelay;
+  final Duration rescanTimeout;
+  final Duration rescanSettle;
 }
 
 /// Owns one central-side connect/pair/reconnect attempt.
@@ -230,6 +266,15 @@ class BleConnectionAttempt {
 }
 
 class BluetoothService {
+  BluetoothService({
+    BleSetupTimings timings = const BleSetupTimings(),
+    @visibleForTesting bool? isAndroid,
+  }) : _timings = timings,
+       _isAndroid = isAndroid ?? Platform.isAndroid;
+
+  final BleSetupTimings _timings;
+  final bool _isAndroid;
+
   // BLE peripheral manager for host advertising mode
   final BlePeripheralManager _peripheralManager = BlePeripheralManager();
 
@@ -477,9 +522,7 @@ class BluetoothService {
     final attempt = BleConnectionAttempt(
       id: ++_nextConnectionAttemptId,
       isHost: asHost,
-      deadline: DateTime.now().add(
-        const Duration(milliseconds: TimingConstants.connectionSetupTimeoutMs),
-      ),
+      deadline: DateTime.now().add(_timings.setup),
       platform: _platformLabel,
     );
     _activeCentralAttempt = attempt;
@@ -634,7 +677,7 @@ class BluetoothService {
         }
       });
 
-      if (Platform.isAndroid) {
+      if (_isAndroid) {
         bondSubscription = device.bondState.listen((bondState) {
           if (!attempt.isActive) return;
 
@@ -674,27 +717,22 @@ class BluetoothService {
       }
     });
 
-    Future<void> connectLink({
+    Future<void> runConnectLoop({
       required bool reconnecting,
       DateTime? reconnectDeadline,
     }) async {
-      final retryDeadline = boundedDeadline(reconnectDeadline);
+      // The first-link budget no longer applies once any link has been up.
+      DateTime retryDeadline() => boundedDeadline(
+        reconnecting || !hasEverConnected ? reconnectDeadline : null,
+      );
       var physicalAttempt = 0;
 
       while (true) {
         ensureAttemptActive();
-        if (retryDeadline.difference(DateTime.now()).inMilliseconds <= 0) {
+        if (retryDeadline().difference(DateTime.now()).inMilliseconds <= 0) {
           throw BleTimeoutException(
-            reconnecting
-                ? 'Timed out waiting for BLE reconnect after pairing'
-                : 'Timed out opening BLE link',
-            timeout: reconnecting
-                ? const Duration(
-                    milliseconds: TimingConstants.pairingReconnectTimeoutMs,
-                  )
-                : const Duration(
-                    milliseconds: TimingConstants.connectionSetupTimeoutMs,
-                  ),
+            'Timed out opening BLE link',
+            timeout: reconnecting ? _timings.pairingReconnect : _timings.setup,
           );
         }
 
@@ -708,7 +746,7 @@ class BluetoothService {
 
         try {
           if (!device.isConnected) {
-            final remainingMs = retryDeadline
+            final remainingMs = retryDeadline()
                 .difference(DateTime.now())
                 .inMilliseconds
                 .clamp(1, TimingConstants.connectionTimeoutMs)
@@ -720,7 +758,7 @@ class BluetoothService {
                 mtu: null,
                 timeout: Duration(milliseconds: remainingMs),
               ),
-              secondaryDeadline: retryDeadline,
+              secondaryDeadline: retryDeadline(),
             );
           }
           ensureAttemptActive();
@@ -729,7 +767,7 @@ class BluetoothService {
         } catch (error) {
           if (!attempt.isActive) rethrow;
           if (!_isRecoverableConnectFailure(error) ||
-              retryDeadline.difference(DateTime.now()).inMilliseconds <= 0) {
+              retryDeadline().difference(DateTime.now()).inMilliseconds <= 0) {
             rethrow;
           }
 
@@ -741,10 +779,11 @@ class BluetoothService {
                   TimingConstants.staleHandleRescanCooldownMs;
           if (_shouldRescanForStaleHandle(error) && canRescanStaleHandle) {
             lastStaleHandleRescanAt = DateTime.now();
-            final replacement = await _rescanExactLobby(
+            final replacement = await rescanExactLobby(
               expectedName: deviceInfo.name,
+              staleId: deviceInfo.id,
               attempt: attempt,
-              deadline: retryDeadline,
+              deadline: retryDeadline(),
             );
             if (replacement != null) {
               await replaceObservedDevice(replacement);
@@ -757,26 +796,59 @@ class BluetoothService {
             tag: 'BluetoothService',
           );
           await delayForAttempt(
-            const Duration(
-              milliseconds: TimingConstants.connectionRetryDelayMs,
-            ),
-            secondaryDeadline: retryDeadline,
+            _timings.retryDelay,
+            secondaryDeadline: retryDeadline(),
           );
         }
       }
     }
 
+    Future<void> connectLink({
+      required bool reconnecting,
+      DateTime? reconnectDeadline,
+    }) async {
+      try {
+        await runConnectLoop(
+          reconnecting: reconnecting,
+          reconnectDeadline: reconnectDeadline,
+        );
+      } catch (error) {
+        // The window can run out inside a connect call, a rescan or a retry
+        // delay. Whichever it was, a paired peer that never came back points to
+        // a stale bond. The overall setup deadline is not evidence of that.
+        final windowExpired =
+            reconnectDeadline != null &&
+            reconnectDeadline.isBefore(attempt.deadline) &&
+            // Timers may fire marginally before the wall clock gets there.
+            reconnectDeadline.difference(DateTime.now()).inMilliseconds <= 50;
+        if (!attempt.isActive ||
+            !windowExpired ||
+            !_isRecoverableConnectFailure(error)) {
+          rethrow;
+        }
+        if (pairingWasObserved) {
+          throw BleTimeoutException(
+            _reconnectAfterPairingExpired,
+            timeout: _timings.pairingReconnect,
+          );
+        }
+        if (!hasEverConnected) {
+          throw BleTimeoutException(
+            _hostUnreachable,
+            timeout: _timings.firstLink,
+          );
+        }
+        rethrow;
+      }
+    }
+
     Future<void> waitForPairingAndUsableLink() async {
       ensureAttemptActive();
-      if (Platform.isAndroid) {
+      if (_isAndroid) {
         // The peripheral initiates createBond asynchronously after the raw
         // link arrives.  Give its BOND_BONDING callback a small observation
         // window before any app-level MTU/discovery/subscribe operation.
-        await delayForAttempt(
-          const Duration(
-            milliseconds: TimingConstants.pairingObservationDelayMs,
-          ),
-        );
+        await delayForAttempt(_timings.pairingObservation);
 
         if (pairingInProgress) {
           attempt.reportPhase(BleSetupPhase.pairing);
@@ -793,9 +865,7 @@ class BluetoothService {
 
       if (linkConnected && device.isConnected) return;
 
-      final reconnectDeadline = DateTime.now().add(
-        const Duration(milliseconds: TimingConstants.pairingReconnectTimeoutMs),
-      );
+      final reconnectDeadline = DateTime.now().add(_timings.pairingReconnect);
       await connectLink(
         reconnecting: hasEverConnected || pairingWasObserved,
         reconnectDeadline: reconnectDeadline,
@@ -803,7 +873,7 @@ class BluetoothService {
 
       // A reconnect after BOND_BONDED always starts with fresh discovery and
       // characteristic handles.  If pairing re-enters meanwhile, wait again.
-      if (Platform.isAndroid && pairingInProgress) {
+      if (_isAndroid && pairingInProgress) {
         await waitForPairingAndUsableLink();
       }
     }
@@ -811,7 +881,7 @@ class BluetoothService {
     Future<BleConnection> initializeFreshGatt() async {
       await waitForPairingAndUsableLink();
 
-      if (Platform.isAndroid) {
+      if (_isAndroid) {
         try {
           await awaitForAttempt<int>(device.requestMtu(BleConstants.maxMtu));
         } catch (error) {
@@ -853,7 +923,10 @@ class BluetoothService {
     try {
       await stopScanning();
       await replaceObservedDevice(deviceInfo);
-      await connectLink(reconnecting: false);
+      await connectLink(
+        reconnecting: false,
+        reconnectDeadline: DateTime.now().add(_timings.firstLink),
+      );
 
       while (true) {
         BleConnection? connection;
@@ -864,7 +937,9 @@ class BluetoothService {
           return;
         } catch (error) {
           if (!attempt.isActive) return;
-          if (_isPairingRejected(error)) rethrow;
+          if (_isPairingRejected(error) || _isReconnectWindowExpired(error)) {
+            rethrow;
+          }
 
           final shouldRecover = _isRecoverableInitialSetupFailure(
             error,
@@ -890,18 +965,10 @@ class BluetoothService {
             'after ${error.runtimeType}',
             tag: 'BluetoothService',
           );
-          await delayForAttempt(
-            const Duration(
-              milliseconds: TimingConstants.connectionRetryDelayMs,
-            ),
-          );
+          await delayForAttempt(_timings.retryDelay);
           await connectLink(
             reconnecting: true,
-            reconnectDeadline: DateTime.now().add(
-              const Duration(
-                milliseconds: TimingConstants.pairingReconnectTimeoutMs,
-              ),
-            ),
+            reconnectDeadline: DateTime.now().add(_timings.pairingReconnect),
           );
         }
       }
@@ -930,7 +997,7 @@ class BluetoothService {
     // Permission and adapter-state failures need an explicit user action;
     // retrying them for the setup deadline only hides the real problem.
     if (text.contains('permission')) return false;
-    if (text.contains('bluetooth is not enabled')) return false;
+    if (_isBluetoothOff(text)) return false;
 
     // Common transient failures while the OS finishes pairing/bonding or
     // while private addresses rotate and are re-resolved.
@@ -938,8 +1005,10 @@ class BluetoothService {
     if (text.contains('bond')) return true;
     if (text.contains('pair')) return true;
     if (text.contains('status 133')) return true;
+    if (text.contains('android-code: 133')) return true; // flutter_blue_plus
     if (text.contains('gatt error')) return true;
     if (text.contains('timeout')) return true;
+    if (text.contains('timed out')) return true; // flutter_blue_plus
 
     // Core Bluetooth does not expose a bond state.  During initial setup, a
     // disconnect or GATT error can simply mean that system pairing UI is still
@@ -969,6 +1038,23 @@ class BluetoothService {
     return error.toString().toLowerCase().contains('pairing was cancelled');
   }
 
+  bool _isBluetoothOff(String lowerCaseError) {
+    return lowerCaseError.contains('bluetooth is not enabled') ||
+        lowerCaseError.contains('bluetooth must be turned on') ||
+        lowerCaseError.contains('bluetooth adapter is off');
+  }
+
+  static const String _hostUnreachable =
+      'Could not reach the other device. Keep both devices nearby and retry.';
+
+  static const String _reconnectAfterPairingExpired =
+      'Timed out waiting for BLE reconnect after pairing';
+
+  bool _isReconnectWindowExpired(Object error) {
+    return error is BleTimeoutException &&
+        error.message == _reconnectAfterPairingExpired;
+  }
+
   bool _shouldRescanForStaleHandle(Object error) {
     final text = error.toString().toLowerCase();
     return text.contains('device not found') ||
@@ -976,8 +1062,15 @@ class BluetoothService {
         text.contains('invalid handle');
   }
 
-  Future<BleDeviceInfo?> _rescanExactLobby({
+  /// Looks for the lobby [expectedName] under a new address, because the phone
+  /// may have rotated the private address [staleId] it was found with.
+  ///
+  /// Returns null, meaning "retry the original device", if [staleId] is still
+  /// advertising, or if zero or several other devices match.
+  @visibleForTesting
+  Future<BleDeviceInfo?> rescanExactLobby({
     required String expectedName,
+    required String staleId,
     required BleConnectionAttempt attempt,
     required DateTime deadline,
   }) async {
@@ -985,48 +1078,71 @@ class BluetoothService {
     final remaining = deadline.difference(DateTime.now());
     if (!attempt.isActive || remaining.inMilliseconds <= 0) return null;
 
-    final scanWindowMs = remaining.inMilliseconds.clamp(
-      1,
-      BleConstants.scanTimeoutSeconds * 1000,
-    );
-    final scanWindow = Duration(milliseconds: scanWindowMs.toInt());
+    // Always leave at least half of the remaining time to connect.
+    final half = remaining ~/ 2;
+    final scanWindow = half < _timings.rescanTimeout
+        ? half
+        : _timings.rescanTimeout;
 
-    final subscription = FlutterBluePlus.scanResults.listen((results) {
-      if (!attempt.isActive) return;
-      for (final result in results) {
-        final name = _extractDeviceName(result).name;
-        // The service UUID filter below and exact name match prevent a stale
-        // remote handle from silently switching the user to another lobby.
-        if (name != expectedName) continue;
-        candidates[result.device.remoteId.str] = BleDeviceInfo(
-          id: result.device.remoteId.str,
-          name: name,
-          rssi: result.rssi,
-          device: result.device,
-        );
-      }
-    });
+    var originalStillPresent = false;
+    final finished = Completer<void>();
+    void finish() {
+      if (!finished.isCompleted) finished.complete();
+    }
 
+    Timer? settleTimer;
+    StreamSubscription<List<ScanResult>>? subscription;
     try {
+      // Stop first: while a scan is running, onScanResults replays its results.
       await FlutterBluePlus.stopScan();
+      subscription = FlutterBluePlus.onScanResults.listen((results) {
+        for (final result in results) {
+          final name = _extractDeviceName(result).name;
+          // The service UUID filter below and exact name match prevent a stale
+          // remote handle from silently switching the user to another lobby.
+          if (name != expectedName) continue;
+          final id = result.device.remoteId.str;
+          if (id == staleId) {
+            originalStillPresent = true;
+            finish();
+            return;
+          }
+          candidates[id] = BleDeviceInfo(
+            id: id,
+            name: name,
+            rssi: result.rssi,
+            device: result.device,
+          );
+          settleTimer ??= Timer(_timings.rescanSettle, finish);
+        }
+      }, onError: (Object _) => finish());
       await FlutterBluePlus.startScan(
         withServices: [Guid(BleConstants.serviceUuid)],
         timeout: scanWindow,
       );
       await _awaitAttemptOperation<void>(
         attempt,
-        Future<void>.delayed(scanWindow),
-        deadline: deadline,
+        finished.future,
+        deadline: DateTime.now().add(scanWindow),
       );
     } catch (_) {
       // A stale-handle scan is best effort.  The ordinary reconnect loop will
       // continue to use the original device if no unambiguous replacement is
       // found before its deadline.
     } finally {
+      settleTimer?.cancel();
       try {
         await FlutterBluePlus.stopScan();
       } catch (_) {}
-      await subscription.cancel();
+      await subscription?.cancel();
+    }
+
+    if (originalStillPresent) {
+      Logger.debug(
+        'BLE setup attempt=${attempt.id} original address is still advertising',
+        tag: 'BluetoothService',
+      );
+      return null;
     }
 
     if (!attempt.isActive || candidates.length != 1) {
@@ -1078,11 +1194,16 @@ class BluetoothService {
   }
 
   String _failureReason(Object error) {
-    final description = error.toString().toLowerCase();
-    if (description.contains('reconnect after pairing')) {
+    if (_isReconnectWindowExpired(error)) {
       return 'Stale pairing information. Forget this device on both phones, then scan again.';
     }
     if (_isPairingRejected(error)) return 'pairing was rejected or cancelled';
+    if (error is BleTimeoutException && error.message == _hostUnreachable) {
+      return _hostUnreachable;
+    }
+    final text = error.toString().toLowerCase();
+    if (text.contains('permission')) return 'Bluetooth permissions not granted';
+    if (_isBluetoothOff(text)) return 'Bluetooth is turned off';
     if (error is BleTimeoutException || error is TimeoutException) {
       return 'setup timed out';
     }
@@ -1091,7 +1212,7 @@ class BluetoothService {
   }
 
   String get _platformLabel {
-    if (Platform.isAndroid) return 'android';
+    if (_isAndroid) return 'android';
     if (Platform.isIOS) return 'ios';
     return Platform.operatingSystem;
   }

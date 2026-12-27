@@ -1,0 +1,532 @@
+import 'dart:async';
+
+import 'package:btchess/application/controllers/bluetooth_controller.dart';
+import 'package:btchess/application/controllers/game_controller.dart';
+import 'package:btchess/core/constants/ble_constants.dart';
+import 'package:btchess/core/errors/ble_exception.dart';
+import 'package:btchess/core/utils/user_error_formatter.dart';
+import 'package:btchess/domain/services/chess_service.dart';
+import 'package:btchess/infrastructure/bluetooth/ble_setup.dart';
+import 'package:btchess/infrastructure/bluetooth/bluetooth_service.dart';
+import 'package:btchess/infrastructure/bluetooth/connection_manager.dart' as cm;
+import 'package:flutter_blue_plus/flutter_blue_plus.dart' as fbp;
+// The fake replaces the plugin's platform layer, which it does not re-export.
+// ignore: depend_on_referenced_packages
+import 'package:flutter_blue_plus_platform_interface/flutter_blue_plus_platform_interface.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:mocktail/mocktail.dart';
+
+const _lobby = '${BleConstants.deviceNamePrefix}-lobby';
+const _oldId = '00:00:00:00:00:01';
+const _newId = '00:00:00:00:00:02';
+const _otherId = '00:00:00:00:00:03';
+
+void main() {
+  late _FakePlatform platform;
+
+  setUpAll(() {
+    platform = _FakePlatform();
+    FlutterBluePlusPlatform.instance = platform;
+    registerFallbackValue(fbp.License.nonprofit);
+    registerFallbackValue(Duration.zero);
+  });
+
+  group('stale address rescan', () {
+    const timings = BleSetupTimings(
+      rescanTimeout: Duration(milliseconds: 1500),
+      rescanSettle: Duration(milliseconds: 60),
+    );
+    late BluetoothService service;
+    late BleConnectionAttempt attempt;
+    late Stopwatch elapsed;
+
+    Future<BleDeviceInfo?> rescan({
+      Duration remaining = const Duration(seconds: 5),
+    }) {
+      elapsed = Stopwatch()..start();
+      return service.rescanExactLobby(
+        expectedName: _lobby,
+        staleId: _oldId,
+        attempt: attempt,
+        deadline: DateTime.now().add(remaining),
+      );
+    }
+
+    setUp(() async {
+      service = BluetoothService(timings: timings);
+      attempt = BleConnectionAttempt(
+        id: 1,
+        isHost: false,
+        platform: 'android',
+        deadline: DateTime.now().add(const Duration(seconds: 10)),
+      );
+      // The lobby scan that found the now stale address. Its results stay
+      // cached in the plugin.
+      platform.onScan = () => platform.advertise(_oldId, _lobby);
+      await fbp.FlutterBluePlus.startScan();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await fbp.FlutterBluePlus.stopScan();
+      expect(fbp.FlutterBluePlus.lastScanResults, hasLength(1));
+    });
+
+    tearDown(() async => attempt.cancel());
+
+    test('finds the new address and stops soon after the match', () async {
+      platform.onScan = () => platform.advertise(_newId, _lobby);
+
+      expect((await rescan())?.id, _newId);
+      expect(elapsed.elapsedMilliseconds, lessThan(1000));
+      expect(fbp.FlutterBluePlus.isScanningNow, isFalse);
+    });
+
+    test('ignores results replayed from the earlier scan', () async {
+      platform.onScan = () {};
+
+      expect(await rescan(), isNull);
+      // Seeing the replayed address would have ended the scan at once.
+      expect(elapsed.elapsedMilliseconds, greaterThanOrEqualTo(1400));
+    });
+
+    test('keeps the original device while it still advertises', () async {
+      platform.onScan = () {
+        platform.advertise(_newId, _lobby);
+        platform.advertise(_oldId, _lobby);
+      };
+
+      expect(await rescan(), isNull);
+      expect(elapsed.elapsedMilliseconds, lessThan(1000));
+    });
+
+    test('refuses to choose between lobbies with the same name', () async {
+      platform.onScan = () {
+        platform.advertise(_newId, _lobby);
+        Timer(
+          const Duration(milliseconds: 20),
+          () => platform.advertise(_otherId, _lobby),
+        );
+      };
+
+      expect(await rescan(), isNull);
+    });
+
+    test('never switches to a differently named lobby', () async {
+      platform.onScan = () => platform.advertise(_newId, '$_lobby-2');
+
+      expect(await rescan(), isNull);
+    });
+
+    test('leaves half of the remaining time to connect', () async {
+      platform.onScan = () {};
+
+      expect(
+        await rescan(remaining: const Duration(seconds: 1)),
+        isNull,
+      );
+      expect(elapsed.elapsedMilliseconds, lessThan(900));
+    });
+  });
+
+  group('setup recovery', () {
+    late _FakeDevice link;
+    late BleDeviceInfo info;
+
+    setUp(() {
+      link = _FakeDevice();
+      info = BleDeviceInfo(
+        id: _oldId,
+        name: _lobby,
+        rssi: -50,
+        device: link.device,
+      );
+    });
+
+    tearDown(() => link.dispose());
+
+    BluetoothService createService({
+      Duration setup = const Duration(seconds: 8),
+      Duration window = const Duration(milliseconds: 600),
+      Duration firstLink = const Duration(seconds: 5),
+    }) => BluetoothService(
+      isAndroid: true,
+      timings: BleSetupTimings(
+        setup: setup,
+        firstLink: firstLink,
+        pairingReconnect: window,
+        pairingObservation: const Duration(milliseconds: 10),
+        retryDelay: const Duration(milliseconds: 20),
+      ),
+    );
+
+    // Runs an attempt that must fail and returns the error and final event.
+    Future<(Object, PeerSetupEvent)> runToFailure(
+      BluetoothService service,
+    ) async {
+      final attempt = service.startConnectionAttempt(info);
+      final last = attempt.phaseStream.last;
+      try {
+        await attempt.connection;
+      } catch (error) {
+        return (error, await last);
+      }
+      throw StateError('setup unexpectedly succeeded');
+    }
+
+    // Joins through the real controller and returns the message users see.
+    Future<String?> joinError(BluetoothService service) async {
+      final gameController = GameController(chessService: const ChessService());
+      final controller = BluetoothController(
+        bluetoothService: service,
+        connectionManager: cm.ConnectionManager(),
+        gameController: gameController,
+        checkPermissions: () async => true,
+      );
+      await controller.joinGame(info);
+      final message = controller.state.lastError;
+      controller.dispose();
+      gameController.dispose();
+      return message;
+    }
+
+    // The phone pairs, the link drops, and the peer never comes back.
+    void pairThenDrop(Future<void> Function() reconnect) {
+      link.onConnect = () async {
+        if (link.connectCalls > 1) return reconnect();
+        link.setConnected(true);
+        link.bond.add(fbp.BluetoothBondState.bonding);
+        Timer(const Duration(milliseconds: 30), () {
+          link.setConnected(false);
+          link.bond.add(fbp.BluetoothBondState.bonded);
+        });
+      };
+    }
+
+    test('pairing rejected during initialize is not retried', () async {
+      link.onDiscover = () {
+        link.bond.add(fbp.BluetoothBondState.bonding);
+        Timer(
+          const Duration(milliseconds: 40),
+          () => link.bond.add(fbp.BluetoothBondState.none),
+        );
+        return link.chessServices();
+      };
+
+      final (error, event) = await runToFailure(createService());
+
+      expect(
+        (error as BleConnectionException).message,
+        contains('Pairing was cancelled'),
+      );
+      expect(link.connectCalls, 1);
+      expect(
+        UserErrorFormatter.formatMessage(event.reason!),
+        'Bluetooth pairing was cancelled or rejected. Please retry.',
+      );
+    });
+
+    test('a missing chess service fails without a reconnect', () async {
+      link.onDiscover = () => [];
+
+      final (error, _) = await runToFailure(createService());
+
+      expect(
+        (error as BleConnectionException).message,
+        'Chess service not found on device',
+      );
+      expect(link.connectCalls, 1);
+    });
+
+    test('a link lost during initialize is recovered', () async {
+      link.onDiscover = () {
+        if (link.connectCalls > 1) return link.chessServices();
+        link.setConnected(false);
+        throw const BleDisconnectedException('link lost');
+      };
+
+      final attempt = createService().startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 2);
+      await attempt.cancel();
+    });
+
+    test('a flutter_blue_plus connect timeout is retried', () async {
+      link.onConnect = () async {
+        if (link.connectCalls == 1) throw _fbpError('Timed out after 10s');
+        link.setConnected(true);
+      };
+
+      final attempt = createService().startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 2);
+      await attempt.cancel();
+    });
+
+    for (final (name, reconnect) in <(String, Future<void> Function())>[
+      ('a connect call hangs', () => Completer<void>().future),
+      ('connects keep failing', () async => throw _fbpError('Timed out')),
+      (
+        'connects fail with 133',
+        () async => throw fbp.FlutterBluePlusException(
+          fbp.ErrorPlatform.android,
+          'connect',
+          133,
+          'ANDROID_SPECIFIC_ERROR',
+        ),
+      ),
+    ]) {
+      test('shows the forget advice when $name after pairing', () async {
+        pairThenDrop(reconnect);
+        final elapsed = Stopwatch()..start();
+
+        expect(
+          await joinError(createService()),
+          contains('Forget this device'),
+        );
+        // One reconnect window, not a second one started by recovery.
+        expect(elapsed.elapsedMilliseconds, lessThan(1200));
+      });
+    }
+
+    for (final (name, connect) in <(String, Future<void> Function())>[
+      ('hangs', () => Completer<void>().future),
+      ('times out', () async => throw _fbpError('Timed out after 10s')),
+      // Also starts a rescan, which must fit into the budget.
+      ('has a stale address', () async => throw _fbpError('Device not found')),
+    ]) {
+      for (final debug in [false, true]) {
+        test('reports an unreachable host when the first connect $name '
+            '(debug=$debug)', () async {
+          UserErrorFormatter.setDebugMode(enabled: debug);
+          addTearDown(() => UserErrorFormatter.setDebugMode(enabled: false));
+          platform.onScan = () {};
+          link.onConnect = connect;
+          final elapsed = Stopwatch()..start();
+
+          expect(
+            await joinError(
+              createService(firstLink: const Duration(milliseconds: 300)),
+            ),
+            'Could not reach the other device. '
+            'Keep both devices nearby and retry.',
+          );
+          expect(elapsed.elapsedMilliseconds, lessThan(2000));
+        });
+      }
+    }
+
+    for (final (error, message) in [
+      ('Bluetooth adapter is off', 'Bluetooth is turned off'),
+      ('Bluetooth must be turned on', 'Bluetooth is turned off'),
+      (
+        'requires android.permission.BLUETOOTH_CONNECT',
+        'Bluetooth permissions not granted',
+      ),
+    ]) {
+      test('fails at once with its own message: $error', () async {
+        link.onConnect = () async => throw _fbpError(error);
+
+        expect(await joinError(createService()), message);
+        expect(link.connectCalls, 1);
+      });
+    }
+
+    test('slow pairing is not cut off by the first-link budget', () async {
+      link.onConnect = () async {
+        link.setConnected(true);
+        link.bond.add(fbp.BluetoothBondState.bonding);
+        Timer(
+          const Duration(milliseconds: 500),
+          () => link.bond.add(fbp.BluetoothBondState.bonded),
+        );
+      };
+
+      final attempt = createService(
+        firstLink: const Duration(milliseconds: 150),
+      ).startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 1);
+      await attempt.cancel();
+    });
+
+    test('the budget stops applying once a link has been up', () async {
+      // The link opens and drops before connect returns, then stays away for
+      // longer than the budget.
+      link.onConnect = () async {
+        if (link.connectCalls == 1) {
+          link.setConnected(true);
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          link.setConnected(false);
+          throw _fbpError('Timed out after 10s');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        link.setConnected(true);
+      };
+
+      final attempt = createService(
+        firstLink: const Duration(milliseconds: 150),
+      ).startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 2);
+      await attempt.cancel();
+    });
+
+    test('no forget advice when pairing was never observed', () async {
+      link.onConnect = () async {
+        if (link.connectCalls > 1) return Completer<void>().future;
+        link.setConnected(true);
+        Timer(
+          const Duration(milliseconds: 5),
+          () => link.setConnected(false),
+        );
+      };
+
+      final (_, event) = await runToFailure(createService());
+
+      expect(event.reason, 'setup timed out');
+    });
+
+    test('no forget advice when the overall deadline ends first', () async {
+      pairThenDrop(() => Completer<void>().future);
+
+      final (_, event) = await runToFailure(
+        createService(
+          setup: const Duration(milliseconds: 300),
+          window: const Duration(seconds: 5),
+        ),
+      );
+
+      expect(event.reason, isNot(contains('Forget')));
+      expect(event.reason, anyOf('setup deadline elapsed', 'setup timed out'));
+    });
+  });
+}
+
+fbp.FlutterBluePlusException _fbpError(String description) =>
+    fbp.FlutterBluePlusException(
+      fbp.ErrorPlatform.fbp,
+      'connect',
+      1,
+      description,
+    );
+
+final class _FakePlatform extends FlutterBluePlusPlatform {
+  final _scan = StreamController<BmScanResponse>.broadcast();
+  void Function() onScan = () {};
+
+  @override
+  Stream<BmScanResponse> get onScanResponse => _scan.stream;
+
+  @override
+  Future<bool> startScan(BmScanSettings request) async {
+    Timer.run(onScan);
+    return true;
+  }
+
+  void advertise(String id, String name) => _scan.add(
+    BmScanResponse(
+      success: true,
+      errorCode: 0,
+      errorString: '',
+      advertisements: [
+        BmScanAdvertisement(
+          remoteId: DeviceIdentifier(id),
+          platformName: name,
+          advName: name,
+          connectable: true,
+          txPowerLevel: null,
+          appearance: null,
+          manufacturerData: const {},
+          serviceData: const {},
+          serviceUuids: const [],
+          rssi: -50,
+        ),
+      ],
+    ),
+  );
+}
+
+class _MockDevice extends Mock implements fbp.BluetoothDevice {}
+
+class _MockService extends Mock implements fbp.BluetoothService {}
+
+class _MockCharacteristic extends Mock
+    implements fbp.BluetoothCharacteristic {}
+
+/// Scriptable remote device; connects and exposes the chess service by default.
+class _FakeDevice {
+  _FakeDevice() {
+    onConnect = () async => setConnected(true);
+    onDiscover = chessServices;
+    when(() => device.remoteId).thenReturn(const DeviceIdentifier(_oldId));
+    when(() => device.platformName).thenReturn(_lobby);
+    when(() => device.isConnected).thenAnswer((_) => _connected);
+    when(() => device.connectionState).thenAnswer((_) => _link.stream);
+    when(() => device.bondState).thenAnswer((_) => bond.stream);
+    when(() => device.requestMtu(any())).thenAnswer((_) async => 247);
+    when(() => device.clearGattCache()).thenAnswer((_) async {});
+    when(() => device.disconnect()).thenAnswer((_) async => setConnected(false));
+    when(() => device.discoverServices()).thenAnswer((_) async => onDiscover());
+    when(
+      () => device.connect(
+        license: any(named: 'license'),
+        mtu: any(named: 'mtu'),
+        timeout: any(named: 'timeout'),
+      ),
+    ).thenAnswer((_) {
+      connectCalls++;
+      return onConnect();
+    });
+  }
+
+  final device = _MockDevice();
+  final bond = StreamController<fbp.BluetoothBondState>.broadcast();
+  final _link = StreamController<fbp.BluetoothConnectionState>.broadcast();
+  bool _connected = false;
+  int connectCalls = 0;
+  late Future<void> Function() onConnect;
+  late List<fbp.BluetoothService> Function() onDiscover;
+
+  // ignore: avoid_positional_boolean_parameters
+  void setConnected(bool connected) {
+    _connected = connected;
+    if (_link.isClosed) return;
+    _link.add(
+      connected
+          ? fbp.BluetoothConnectionState.connected
+          : fbp.BluetoothConnectionState.disconnected,
+    );
+  }
+
+  List<fbp.BluetoothService> chessServices() {
+    final service = _MockService();
+    final characteristics = [
+      BleConstants.moveCharacteristicUuid,
+      BleConstants.stateNotifyCharacteristicUuid,
+      BleConstants.controlCharacteristicUuid,
+    ].map((uuid) {
+      final characteristic = _MockCharacteristic();
+      when(() => characteristic.uuid).thenReturn(Guid(uuid));
+      when(
+        () => characteristic.properties,
+      ).thenReturn(const fbp.CharacteristicProperties(notify: true));
+      when(
+        () => characteristic.setNotifyValue(any()),
+      ).thenAnswer((_) async => true);
+      when(
+        () => characteristic.onValueReceived,
+      ).thenAnswer((_) => const Stream.empty());
+      return characteristic;
+    }).toList();
+    when(() => service.uuid).thenReturn(Guid(BleConstants.serviceUuid));
+    when(() => service.characteristics).thenReturn(characteristics);
+    return [service];
+  }
+
+  void dispose() {
+    unawaited(bond.close());
+    unawaited(_link.close());
+  }
+}
