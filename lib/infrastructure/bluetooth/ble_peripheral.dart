@@ -505,6 +505,9 @@ class BlePeripheralManager {
 
     _pendingLinkConnected = false;
     _pendingStateNotifySubscribed = false;
+    // A handshake belongs to the link it arrived on; the client sends a new
+    // one after reconnecting.
+    _earlyHandshake = null;
 
     if (_connectedClientId == deviceId) {
       // A disconnect after protocol readiness is a real game disconnect and
@@ -667,13 +670,18 @@ class BlePeripheralManager {
     _emitSetupPhase(BleSetupPhase.ready);
     _clientConnectedController.add(peerId);
     unawaited(_stopAdvertisingForReadyPeer());
-    _forwardEarlyHandshakeWhenReady(peerId, _setupAttemptId);
   }
 
-  void _forwardEarlyHandshakeWhenReady(String peerId, int attemptId) {
+  /// Delivers a handshake that arrived before the peer was ready, at most once.
+  ///
+  /// [messages] is a broadcast stream and drops events nobody hears, so the
+  /// host transport calls this once its own consumer is listening.
+  void deliverEarlyHandshake() {
+    final peerId = _connectedClientId;
     final handshake = _earlyHandshake;
+    if (peerId == null || handshake == null) return;
     _earlyHandshake = null;
-    if (handshake == null) return;
+    final attemptId = _setupAttemptId;
 
     void forward() {
       if (_connectedClientId != peerId ||
