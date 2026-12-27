@@ -229,6 +229,98 @@ void main() {
     });
   });
 
+  group('bond lost while the link is live', () {
+    // The order the Android plugin sends: link, subscription, then bond.
+    void loseBond(String peer) {
+      peripheral.emitConnection(peer, isConnected: false);
+      peripheral.emitSubscription(
+        peer,
+        BleConstants.stateNotifyCharacteristicUuid,
+        isSubscribed: false,
+      );
+      peripheral.emitBond(peer, BondState.none);
+    }
+
+    late List<BleSetupPhase> phases;
+    late List<String> disconnected;
+
+    setUp(() {
+      phases = [];
+      disconnected = [];
+      manager.setupEvents.listen((event) => phases.add(event.phase));
+      manager.clientDisconnected.listen(disconnected.add);
+    });
+
+    test('disconnects a ready peer once without a pairing phase', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      peripheral.emitBond('peer-1', BondState.bonded);
+      peripheral.emitSubscription(
+        'peer-1',
+        BleConstants.stateNotifyCharacteristicUuid,
+        isSubscribed: true,
+      );
+      await _flushEvents();
+      expect(manager.hasConnectedClient, isTrue);
+      phases.clear();
+
+      loseBond('peer-1');
+      await _flushEvents();
+
+      expect(manager.hasConnectedClient, isFalse);
+      expect(disconnected, ['peer-1']);
+      expect(phases, isEmpty);
+    });
+
+    test('fails a peer that was pairing and accepts the next one', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      peripheral.emitBond('peer-1', BondState.bonding);
+      loseBond('peer-1');
+      await _flushEvents();
+
+      expect(phases.last, BleSetupPhase.failed);
+      expect(peripheral.advertising, isTrue);
+      expect(disconnected, isEmpty);
+
+      peripheral.emitConnection('peer-2', isConnected: true);
+      peripheral.emitSubscription(
+        'peer-2',
+        BleConstants.stateNotifyCharacteristicUuid,
+        isSubscribed: true,
+      );
+      expect(manager.connectedClientId, 'peer-2');
+    });
+
+    test('fails an already bonded peer that was not ready yet', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      peripheral.emitBond('peer-1', BondState.bonded);
+      loseBond('peer-1');
+      await _flushEvents();
+
+      expect(phases.last, BleSetupPhase.failed);
+      expect(peripheral.advertising, isTrue);
+    });
+  });
+
+  test('an unsubscribe does not open a session or revive a link', () async {
+    final phases = <BleSetupPhase>[];
+    manager.setupEvents.listen((event) => phases.add(event.phase));
+    void unsubscribe() => peripheral.emitSubscription(
+      'peer-1',
+      BleConstants.stateNotifyCharacteristicUuid,
+      isSubscribed: false,
+    );
+
+    unsubscribe();
+    await _flushEvents();
+    expect(phases, isEmpty);
+
+    peripheral.emitConnection('peer-1', isConnected: true);
+    peripheral.emitConnection('peer-1', isConnected: false);
+    unsubscribe();
+    await _flushEvents();
+    expect(phases.last, BleSetupPhase.awaitingReconnect);
+  });
+
   test('keeps a pairing attempt alive across a bonding disconnect', () async {
     final phases = <BleSetupPhase>[];
     final phaseSub = manager.setupEvents.listen((event) {

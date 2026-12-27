@@ -546,7 +546,8 @@ class BlePeripheralManager {
         _promotePeerWhenReady();
         break;
       case BondState.none:
-        if (_bondingObserved) {
+        // The plugin reports the link as lost before a failed or removed bond.
+        if (_bondingObserved || !_pendingLinkConnected) {
           _failPendingSetup('Pairing was cancelled or rejected');
         } else {
           // This is the initial BOND_NONE emitted by Android just before
@@ -569,11 +570,14 @@ class BlePeripheralManager {
     // On Apple platforms a subscription is the first dependable signal that
     // a central is interacting with our peripheral.  It also implies an
     // active link and CoreBluetooth has completed any required pairing.
-    _ensurePendingPeer(
-      deviceId,
-      inferredLinkConnected: true,
-      inferredBonded: !Platform.isAndroid,
-    );
+    // An unsubscribe proves nothing: Android sends one after a lost link.
+    if (isSubscribed) {
+      _ensurePendingPeer(
+        deviceId,
+        inferredLinkConnected: true,
+        inferredBonded: !Platform.isAndroid,
+      );
+    }
     if (!_isActivePeer(deviceId)) return;
 
     _pendingStateNotifySubscribed = isSubscribed;

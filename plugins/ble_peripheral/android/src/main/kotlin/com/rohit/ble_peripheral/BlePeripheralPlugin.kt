@@ -66,6 +66,9 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
     private val peerSessions = PeerSessionTracker()
 
     private var isAdvertising: Boolean? = null
+
+    // Also read from Bluetooth binder threads when a request claims a link.
+    @Volatile
     private var advertisingRequested = false
     private var advertisingStartPending = false
     private var advertisingGeneration = 0L
@@ -141,6 +144,16 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         // advertisement alive instead of issuing a second start request.
         if (advertisingRequested || advertisingStartPending || isAdvertising == true) {
             return
+        }
+        // A new advertisement looks for a new opponent. Release a peer left
+        // over from an earlier lobby, or it would keep the only slot.
+        peerSessions.clear()?.let { peer ->
+            val device = removeConnectedDevice(peer.address)
+            if (peer.linkConnected) {
+                emitLinkLost(peer.address, device?.name, peer.subscriptions)
+                device?.let { gattServer?.cancelConnection(it) }
+            }
+            logPeer("Released previous peer before advertising", peer)
         }
         advertisingRequested = true
         advertisingStartPending = true
@@ -319,14 +332,47 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
     }
 
     private fun handleLinkConnected(device: BluetoothDevice, status: Int) {
-        val update = peerSessions.onLinkConnected(device.address, device.bondState.toPeerBondState())
+        val update = peerSessions.onLinkConnected(
+            address = device.address,
+            observedBondState = device.bondState.toPeerBondState(),
+            acceptNewPeer = advertisingRequested,
+        )
         if (!update.accepted) {
-            Log.w(TAG, "Rejected a second GATT peer=${redactDeviceId(device.address)}")
-            gattServer?.cancelConnection(device)
+            if (update.rejectedBecauseBusy) {
+                Log.w(TAG, "Rejected a second GATT peer=${redactDeviceId(device.address)}")
+                gattServer?.cancelConnection(device)
+            } else {
+                // Possibly one of the phone's own accessories: leave it alone.
+                Log.d(TAG, "Ignored GATT link while not advertising")
+            }
             return
         }
+        announceLink(device, status, update)
+    }
 
+    /**
+     * Returns the session generation for a GATT request, first opening a
+     * session if the request comes from a link that predates advertising.
+     */
+    private fun generationForRequest(device: BluetoothDevice): Long? {
+        peerSessions.currentGenerationIfConnected(device.address)?.let { return it }
+        val update = peerSessions.claimIgnoredLink(
+            address = device.address,
+            observedBondState = device.bondState.toPeerBondState(),
+            acceptNewPeer = advertisingRequested,
+        ) ?: return null
+        // Posted before the caller posts the request, so Dart sees the link first.
+        runOnMain { announceLink(device, BluetoothGatt.GATT_SUCCESS, update) }
+        return update.snapshot?.generation
+    }
+
+    private fun announceLink(
+        device: BluetoothDevice,
+        status: Int,
+        update: PeerConnectionUpdate,
+    ) {
         val peer = update.snapshot ?: return
+        if (!peerSessions.isCurrentConnected(peer.address, peer.generation)) return
         // Register raw GATT connectivity before pairing. It is intentionally
         // not a protocol-ready signal.
         registerConnectedDevice(device)
@@ -369,10 +415,29 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         if (shouldCreateBond && peerSessions.markBondRequested(device.address, generation)) {
             val started = device.createBond()
             if (!started) {
-                Log.w(TAG, "createBond was not accepted for peer=${redactDeviceId(device.address)}")
+                handleBondRequestNotStarted(device, generation)
             } else {
                 Log.d(TAG, "Requested system pairing for peer=${redactDeviceId(device.address)}")
             }
+        }
+    }
+
+    private fun handleBondRequestNotStarted(device: BluetoothDevice, generation: Long) {
+        val state = peerSessions.onBondRequestNotStarted(
+            address = device.address,
+            generation = generation,
+            observedBondState = device.bondState.toPeerBondState(),
+        ) ?: return
+        Log.w(
+            TAG,
+            "createBond was not accepted for peer=${redactDeviceId(device.address)} bond=$state",
+        )
+        if (state == PeerBondState.NONE) {
+            // No bond broadcast will follow. Drop the link so that the client's
+            // reconnect requests pairing again instead of waiting for nothing.
+            gattServer?.cancelConnection(device)
+        } else {
+            emitBondState(device.address, state)
         }
     }
 
@@ -394,13 +459,17 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         )
         // Preserve raw link semantics for Dart. Subscription callbacks follow
         // so clients can clear their per-link CCCD state deterministically.
-        emitConnectionState(device.address, connected = false)
-        update.subscriptionsToClear.forEach { characteristicId ->
+        emitLinkLost(device.address, device.name, update.subscriptionsToClear)
+    }
+
+    private fun emitLinkLost(deviceId: String, name: String?, subscriptions: Set<String>) {
+        emitConnectionState(deviceId, connected = false)
+        subscriptions.forEach { characteristicId ->
             emitSubscriptionState(
-                deviceId = device.address,
+                deviceId = deviceId,
                 characteristicId = characteristicId,
                 isSubscribed = false,
-                name = device.name,
+                name = name,
             )
         }
     }
@@ -416,6 +485,14 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
 
         val peer = update.snapshot ?: return
         logPeer("Bond state changed to ${bondState.name}", peer)
+        if (update.linkLost) {
+            // The tracker has dropped this session, so the stack's own
+            // disconnect callback will be ignored. Report the loss here, before
+            // the bond state: Dart then handles a ready peer as a disconnect
+            // and an unfinished one as a failed pairing. Send all of it now,
+            // without waiting for replies, so a reconnect cannot come between.
+            emitLinkLost(device.address, device.name, update.subscriptionsToClear)
+        }
         emitBondState(device.address, bondState)
 
         if (update.pairingFailed) {
@@ -613,7 +690,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     offset,
                     value,
                 )
-                val generation = peerSessions.currentGenerationIfConnected(device.address)
+                val generation = generationForRequest(device)
                 if (generation == null) {
                     if (responseNeeded) {
                         gattServer?.sendResponse(
@@ -713,7 +790,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     value,
                 )
                 val peer = device ?: return
-                val generation = peerSessions.currentGenerationIfConnected(peer.address)
+                val generation = generationForRequest(peer)
                 runOnMain {
                     if (generation == null ||
                         !peerSessions.isCurrentConnected(peer.address, generation)
