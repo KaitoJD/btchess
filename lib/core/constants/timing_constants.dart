@@ -13,6 +13,11 @@ abstract class TimingConstants {
   static const int pairingReconnectTimeoutMs = 30000;
   static const int pairingObservationDelayMs = 500;
   static const int staleHandleRescanCooldownMs = 6000;
+  // Kept well below the reconnect window so there is time left to connect.
+  static const int staleHandleRescanTimeoutMs = 8000;
+  // After the first match, keep listening briefly for a lobby of the same name.
+  static const int staleHandleRescanSettleMs = 1500;
+  // Limits opening the very first link, so an unreachable host fails early.
   static const int connectionRecoveryBudgetMs = 30000;
   static const int connectionRetryDelayMs = 1200;
   static const int handshakeTimeoutMs = 45000;

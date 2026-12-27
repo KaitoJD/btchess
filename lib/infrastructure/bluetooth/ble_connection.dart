@@ -144,6 +144,9 @@ class BleConnection implements BleTransport {
         'initialize() failed (${e.runtimeType})',
         tag: 'BleConnection',
       );
+      // Keep our own errors intact: the caller decides from them whether to
+      // retry, for example never after a rejected pairing.
+      if (e is BleException) rethrow;
       throw BleConnectionException(
         'Failed to initialize BLE GATT setup',
         originalError: e,

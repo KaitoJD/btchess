@@ -144,6 +144,9 @@ abstract class UserErrorFormatter {
         lower == 'bluetooth permission is required') {
       return 'Bluetooth permissions not granted';
     }
+    if (lower.contains('could not reach the other device')) {
+      return 'Could not reach the other device. Keep both devices nearby and retry.';
+    }
     if (lower.contains('device not found')) {
       return 'Device temporarily unavailable while pairing. Retrying...';
     }

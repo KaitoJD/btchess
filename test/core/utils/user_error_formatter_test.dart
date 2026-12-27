@@ -92,6 +92,13 @@ void main() {
       expect(message, 'Bluetooth pairing timed out. Please retry.');
     });
 
+    test('keeps the unreachable device message', () {
+      const message =
+          'Could not reach the other device. Keep both devices nearby and retry.';
+
+      expect(UserErrorFormatter.formatMessage(message), message);
+    });
+
     test('maps a stale pairing to forget-device guidance', () {
       final message = UserErrorFormatter.formatMessage(
         'Stale pairing information. Forget this device on both phones, then scan again.',
