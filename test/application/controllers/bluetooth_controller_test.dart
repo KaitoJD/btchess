@@ -35,6 +35,8 @@ void main() {
   late StreamController<cm.ConnectionState> connStateController;
   late StreamController<BleMessage> messageController;
   late StreamController<PeerSetupEvent> hostSetupEventController;
+  late StreamController<List<BleDeviceInfo>> devicesController;
+  late StreamController<void> scanEndedController;
   late bool hasPermission;
   late bool requestGranted;
   late bool permanentlyDenied;
@@ -54,6 +56,8 @@ void main() {
     connStateController = StreamController<cm.ConnectionState>.broadcast();
     messageController = StreamController<BleMessage>.broadcast();
     hostSetupEventController = StreamController<PeerSetupEvent>.broadcast();
+    devicesController = StreamController<List<BleDeviceInfo>>.broadcast();
+    scanEndedController = StreamController<void>.broadcast();
 
     // Stub streams so _init() doesn't crash
     when(
@@ -64,7 +68,10 @@ void main() {
     ).thenAnswer((_) => messageController.stream);
     when(
       () => mockBluetoothService.discoveredDevices,
-    ).thenAnswer((_) => const Stream<List<BleDeviceInfo>>.empty());
+    ).thenAnswer((_) => devicesController.stream);
+    when(
+      () => mockBluetoothService.scanEnded,
+    ).thenAnswer((_) => scanEndedController.stream);
     when(
       () => mockBluetoothService.isBluetoothOn,
     ).thenAnswer((_) async => true);
@@ -110,6 +117,8 @@ void main() {
     connStateController.close();
     messageController.close();
     hostSetupEventController.close();
+    devicesController.close();
+    scanEndedController.close();
   });
 
   group('BluetoothController', () {
@@ -132,6 +141,37 @@ void main() {
     });
 
     group('scanning', () {
+      test('lists lobbies only while scanning', () async {
+        when(
+          () => mockBluetoothService.startScanning(),
+        ).thenAnswer((_) async {});
+        final lobbies = [
+          BleDeviceInfo(
+            id: 'host',
+            name: 'BTChess-host',
+            rssi: -50,
+            device: BluetoothDevice.fromId('host'),
+          ),
+        ];
+        await controller.startScanning();
+        devicesController.add(lobbies);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.state.scannedDevices, hasLength(1));
+
+        scanEndedController.add(null);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.state.isScanning, isFalse);
+        expect(
+          controller.state.connectionStatus,
+          BleConnectionStatus.disconnected,
+        );
+        expect(controller.state.scannedDevices, isEmpty);
+
+        devicesController.add(lobbies);
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.state.scannedDevices, isEmpty);
+      });
+
       test('initial scanning state is false', () {
         expect(controller.state.isScanning, isFalse);
       });

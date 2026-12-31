@@ -100,6 +100,7 @@ void main() {
     when(() => repository.saveGame(any())).thenAnswer((_) async {});
     final service = MockBluetoothService();
     when(() => service.discoveredDevices).thenAnswer((_) => const Stream.empty());
+    when(() => service.scanEnded).thenAnswer((_) => const Stream.empty());
     when(() => service.adapterState).thenAnswer(
       (_) => const Stream<BluetoothAdapterState>.empty(),
     );

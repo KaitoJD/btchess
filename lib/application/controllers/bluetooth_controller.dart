@@ -64,6 +64,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   StreamSubscription<cm.ConnectionState>? _connectionStateSubscription;
   StreamSubscription<BleMessage>? _messageSubscription;
   StreamSubscription<List<BleDeviceInfo>>? _deviceScanSubscription;
+  StreamSubscription<void>? _scanEndedSubscription;
   StreamSubscription<String>? _clientConnectedSubscription;
   StreamSubscription<PeerSetupEvent>? _hostSetupSubscription;
   StreamSubscription<String>? _advertisingFailureSubscription;
@@ -115,6 +116,9 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     // Listen to scanned BLE devices
     _deviceScanSubscription = _bluetoothService.discoveredDevices.listen(
       _onDevicesDiscovered,
+    );
+    _scanEndedSubscription = _bluetoothService.scanEnded.listen(
+      (_) => _onScanEnded(),
     );
 
     // Check initial Bluetooth adapter state
@@ -246,8 +250,21 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   }
 
   void _onDevicesDiscovered(List<BleDeviceInfo> devices) {
-    if (!mounted) return;
+    // A late list must not bring back lobbies from before.
+    if (!mounted || !state.isScanning) return;
     state = state.copyWith(scannedDevices: devices);
+  }
+
+  // Offers to scan again instead of showing a list that is no longer updated.
+  void _onScanEnded() {
+    if (!mounted || !state.isScanning) return;
+    state = state.copyWith(
+      isScanning: false,
+      scannedDevices: [],
+      connectionStatus: state.connectionStatus == BleConnectionStatus.scanning
+          ? BleConnectionStatus.disconnected
+          : null,
+    );
   }
 
   // Sets the host color code for BLE handshake
@@ -1530,6 +1547,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     _connectionStateSubscription?.cancel();
     _messageSubscription?.cancel();
     _deviceScanSubscription?.cancel();
+    _scanEndedSubscription?.cancel();
     _clientConnectedSubscription?.cancel();
     _hostSetupSubscription?.cancel();
     _advertisingFailureSubscription?.cancel();

@@ -135,6 +135,180 @@ void main() {
     });
   });
 
+  group('lobby scan', () {
+    const goneAfter = Duration(milliseconds: 300);
+    late BluetoothService service;
+    late List<List<String>> lists;
+    late int ended;
+
+    Future<void> pause(int ms) =>
+        Future<void>.delayed(Duration(milliseconds: ms));
+
+    BluetoothService create({bool isIOS = false}) {
+      final created = BluetoothService(
+        isIOS: isIOS,
+        timings: const BleSetupTimings(
+          scanFallbackDelay: Duration(milliseconds: 60),
+          lobbyGoneAfter: goneAfter,
+        ),
+      );
+      created.discoveredDevices.listen(
+        (devices) => lists.add([for (final d in devices) '${d.id} ${d.name}']),
+      );
+      created.scanEnded.listen((_) => ended++);
+      return created;
+    }
+
+    setUp(() {
+      lists = [];
+      ended = 0;
+      platform
+        ..onScan = (() {})
+        ..scans.clear();
+      service = create();
+    });
+
+    tearDown(() async {
+      await service.stopScanning();
+      await fbp.FlutterBluePlus.stopScan();
+      platform
+        ..onScan = (() {})
+        ..startError = null
+        ..beforeStart = null;
+    });
+
+    test('a new scan does not list the lobby of the last game', () async {
+      platform.onScan = () => platform.advertise(_oldId, _lobby);
+      await service.startScanning();
+      await pause(20);
+      expect(lists.last, ['$_oldId $_lobby']);
+      await service.stopScanning();
+      lists.clear();
+      platform
+        ..onScan = (() {})
+        ..scans.clear();
+
+      await service.startScanning();
+      await pause(120);
+
+      expect(lists.expand((list) => list), isEmpty);
+      // An old lobby also kept the unfiltered scan from starting.
+      expect(platform.scans, hasLength(2));
+      expect(platform.scans.first.withServices, isNotEmpty);
+      expect(platform.scans.last.withServices, isEmpty);
+      expect(ended, 0);
+    });
+
+    test('a lobby disappears when it closes, others stay', () async {
+      platform.onScan = () => platform.advertise(_oldId, _lobby);
+      await service.startScanning();
+      final open = Timer.periodic(
+        const Duration(milliseconds: 50),
+        (_) => platform.advertise(_newId, '$_lobby-2'),
+      );
+      await pause(100);
+      expect(lists.last, hasLength(2));
+
+      await pause(500);
+      open.cancel();
+      expect(lists.last, ['$_newId $_lobby-2']);
+    });
+
+    test('a remembered name alone is not a lobby', () async {
+      service = create(isIOS: true);
+      platform.onScan = () =>
+          platform.advertise(_oldId, _lobby, advertisedName: null);
+      await service.startScanning();
+      await pause(30);
+
+      expect(platform.scans.single.withServices, isEmpty);
+      expect(lists, isEmpty);
+    });
+
+    test('other packets of a former host do not keep its lobby', () async {
+      service = create(isIOS: true);
+      platform.onScan = () => platform.advertise(_oldId, _lobby);
+      await service.startScanning();
+      final other = Timer.periodic(
+        const Duration(milliseconds: 40),
+        (_) => platform.advertise(_oldId, _lobby, advertisedName: null),
+      );
+      await pause(100);
+      expect(lists.last, hasLength(1));
+      await pause(500);
+      other.cancel();
+      expect(lists.last, isEmpty);
+    });
+
+    test('keeps the name when a packet has only the service', () async {
+      platform.onScan = () {
+        platform.advertise(_oldId, _lobby);
+        platform.advertise(
+          _oldId,
+          'Phone',
+          advertisedName: null,
+          serviceUuids: [fbp.Guid(BleConstants.serviceUuid)],
+        );
+      };
+      await service.startScanning();
+      await pause(20);
+
+      expect(lists.last, ['$_oldId $_lobby']);
+    });
+
+    test('scans again after a scan that could not start', () async {
+      platform.startError = StateError('Location services are required');
+      await expectLater(service.startScanning(), throwsStateError);
+      expect(service.isScanning, isFalse);
+
+      platform
+        ..startError = null
+        ..onScan = (() => platform.advertise(_newId, _lobby));
+      await service.startScanning();
+      await pause(20);
+      expect(lists.last, ['$_newId $_lobby']);
+    });
+
+    test('reports a scan that ends by itself', () async {
+      await service.startScanning();
+      await fbp.FlutterBluePlus.stopScan();
+      await pause(10);
+
+      expect(ended, 1);
+      expect(service.isScanning, isFalse);
+    });
+
+    test('reports a scan that fails', () async {
+      platform.onScan = platform.failScan;
+      await service.startScanning();
+      await pause(20);
+
+      expect(ended, 1);
+      expect(service.isScanning, isFalse);
+      expect(fbp.FlutterBluePlus.isScanningNow, isFalse);
+    });
+
+    test('stopping while a scan starts leaves nothing running', () async {
+      final starting = service.startScanning();
+      await service.stopScanning();
+      await starting;
+      await pause(100);
+      expect(fbp.FlutterBluePlus.isScanningNow, isFalse);
+
+      // The same while the unfiltered scan replaces the filtered one.
+      await service.startScanning();
+      final release = Completer<void>();
+      platform.beforeStart = () => release.future;
+      await pause(80);
+      final stopping = service.stopScanning();
+      release.complete();
+      await stopping;
+      await pause(20);
+      expect(fbp.FlutterBluePlus.isScanningNow, isFalse);
+      expect(ended, 0);
+    });
+  });
+
   group('setup recovery', () {
     late _FakeDevice link;
     late BleDeviceInfo info;
@@ -788,7 +962,7 @@ void main() {
 
         expect(goodbyes().single.reason, 0x09);
         expect(goodbyes().single.winner, 0x00);
-        verify(() => link.device.disconnect()).called(1);
+        verify(() => link.device.disconnect(queue: any(named: 'queue'))).called(1);
         expect(lobby.state.status, LobbyStatus.idle);
       });
 
@@ -797,7 +971,7 @@ void main() {
         await lobby.leaveLobby();
 
         expect(goodbyes().single.winner, 0x02);
-        verify(() => link.device.disconnect()).called(1);
+        verify(() => link.device.disconnect(queue: any(named: 'queue'))).called(1);
       });
 
       test('a host that leaves the lobby makes the guest hang up', () async {
@@ -809,7 +983,7 @@ void main() {
         expect(lobby.state.status, LobbyStatus.error);
         expect(lobby.state.lastError, 'Your opponent left the game.');
         expect(goodbyes(), isEmpty);
-        verify(() => link.device.disconnect()).called(1);
+        verify(() => link.device.disconnect(queue: any(named: 'queue'))).called(1);
       });
 
       test('a host that leaves a game loses it', () async {
@@ -821,7 +995,7 @@ void main() {
         expect(result.reason, GameEndReason.disconnect);
         expect(result.winner, Winner.white);
         expect(manager.state, cm.ConnectionState.disconnected);
-        verify(() => link.device.disconnect()).called(1);
+        verify(() => link.device.disconnect(queue: any(named: 'queue'))).called(1);
       });
 
       test('a host that leaves a finished game changes no result', () async {
@@ -832,7 +1006,7 @@ void main() {
         await settle();
 
         expect(gameController.state!.result, result);
-        verify(() => link.device.disconnect()).called(1);
+        verify(() => link.device.disconnect(queue: any(named: 'queue'))).called(1);
       });
 
       test('leaving while a retry waits does not connect', () async {
@@ -865,9 +1039,14 @@ fbp.FlutterBluePlusException _fbpError(String description) =>
       description,
     );
 
+const _sameName = '<same>';
+
 final class _FakePlatform extends FlutterBluePlusPlatform {
   final _scan = StreamController<BmScanResponse>.broadcast();
   void Function() onScan = () {};
+  final scans = <BmScanSettings>[];
+  Error? startError;
+  Future<void> Function()? beforeStart;
 
   @override
   Stream<BmScanResponse> get onScanResponse => _scan.stream;
@@ -879,11 +1058,28 @@ final class _FakePlatform extends FlutterBluePlusPlatform {
 
   @override
   Future<bool> startScan(BmScanSettings request) async {
+    scans.add(request);
+    await beforeStart?.call();
+    if (startError case final error?) throw error;
     Timer.run(onScan);
     return true;
   }
 
-  void advertise(String id, String name) => _scan.add(
+  void failScan() => _scan.add(
+    BmScanResponse(
+      success: false,
+      errorCode: 2,
+      errorString: 'failed',
+      advertisements: const [],
+    ),
+  );
+
+  void advertise(
+    String id,
+    String name, {
+    String? advertisedName = _sameName,
+    List<fbp.Guid> serviceUuids = const [],
+  }) => _scan.add(
     BmScanResponse(
       success: true,
       errorCode: 0,
@@ -892,13 +1088,13 @@ final class _FakePlatform extends FlutterBluePlusPlatform {
         BmScanAdvertisement(
           remoteId: DeviceIdentifier(id),
           platformName: name,
-          advName: name,
+          advName: identical(advertisedName, _sameName) ? name : advertisedName,
           connectable: true,
           txPowerLevel: null,
           appearance: null,
           manufacturerData: const {},
           serviceData: const {},
-          serviceUuids: const [],
+          serviceUuids: serviceUuids,
           rssi: -50,
         ),
       ],
@@ -928,7 +1124,9 @@ class _FakeDevice {
     when(() => device.disconnectReason).thenAnswer((_) => lossReason);
     when(() => device.requestMtu(any())).thenAnswer((_) async => 247);
     when(() => device.clearGattCache()).thenAnswer((_) async {});
-    when(() => device.disconnect()).thenAnswer((_) => onDisconnect());
+    when(
+      () => device.disconnect(queue: any(named: 'queue')),
+    ).thenAnswer((_) => onDisconnect());
     when(() => device.discoverServices()).thenAnswer((_) async => onDiscover());
     when(
       () => device.connect(

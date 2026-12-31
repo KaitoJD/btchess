@@ -327,7 +327,9 @@ class BleConnection implements BleTransport {
     await _closeMessageStream();
 
     try {
-      await device.disconnect();
+      // Do not wait behind a request the opponent no longer answers: that
+      // would keep the link open, and block the next game, for many seconds.
+      await device.disconnect(queue: false);
     } catch (e) {
       // Ignore disconnect errors
     }

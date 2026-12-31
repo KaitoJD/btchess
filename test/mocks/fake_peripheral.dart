@@ -23,6 +23,9 @@ class FakePeripheral extends BlePeripheralInterface {
 
   /// Can delay or fail the start of advertising.
   Future<void> Function() onStart = () async {};
+
+  /// Makes stopping the advertiser fail.
+  Exception? stopError;
   AdvertisementStatusUpdateCallback? _advertisingStatus;
   BleStateCallback? _bleState;
   WriteRequestCallback? _writeRequest;
@@ -118,8 +121,9 @@ class FakePeripheral extends BlePeripheralInterface {
 
   @override
   Future<void> stopAdvertising() async {
-    advertising = false;
     calls.add('stopAdvertising');
+    if (stopError case final error?) throw error;
+    advertising = false;
     // The plugin reports a normal stop as well.
     _advertisingStatus?.call(false, null);
   }
