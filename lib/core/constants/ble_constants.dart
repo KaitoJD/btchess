@@ -21,8 +21,11 @@ abstract class BleConstants {
   // Advertising
 
   static const int advertisingIntervalMs = 100;
-  static const int scanTimeoutSeconds = 30;
+  static const int scanTimeoutSeconds = 120;
   static const int scanFallbackDelaySeconds = 3;
+
+  // An open lobby advertises several times per second.
+  static const int lobbyGoneAfterSeconds = 6;
   static const String deviceNamePrefix = 'BTChess';
 
   // A legacy advertisement holds 31 bytes: 3 for the flags, 4 for the service

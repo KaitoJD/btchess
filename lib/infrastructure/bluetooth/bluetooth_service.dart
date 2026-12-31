@@ -25,7 +25,8 @@ class BleDeviceInfo {
   final BluetoothDevice device;
 }
 
-/// Durations of one central-side setup attempt. Tests use shorter ones.
+/// Durations of scanning and of one central-side setup attempt. Tests use
+/// shorter ones.
 class BleSetupTimings {
   const BleSetupTimings({
     this.setup = const Duration(
@@ -52,6 +53,12 @@ class BleSetupTimings {
     this.rescanSettle = const Duration(
       milliseconds: TimingConstants.staleHandleRescanSettleMs,
     ),
+    this.scanFallbackDelay = const Duration(
+      seconds: BleConstants.scanFallbackDelaySeconds,
+    ),
+    this.lobbyGoneAfter = const Duration(
+      seconds: BleConstants.lobbyGoneAfterSeconds,
+    ),
   });
 
   final Duration setup;
@@ -62,6 +69,8 @@ class BleSetupTimings {
   final Duration retryDelay;
   final Duration rescanTimeout;
   final Duration rescanSettle;
+  final Duration scanFallbackDelay;
+  final Duration lobbyGoneAfter;
 }
 
 /// Owns one central-side connect/pair/reconnect attempt.
@@ -321,19 +330,32 @@ class BluetoothService {
   final StreamController<List<BleDeviceInfo>> _devicesController =
       StreamController<List<BleDeviceInfo>>.broadcast();
 
-  // Currently discovered devices
+  // Tells that a scan ended without a call to [stopScanning]
+  final StreamController<void> _scanEndedController =
+      StreamController<void>.broadcast();
+
+  static final Guid _chessService = Guid(BleConstants.serviceUuid);
+
+  // Lobbies that are open now, and when each was last heard
   final Map<String, BleDeviceInfo> _discoveredDevices = {};
+  final Map<String, DateTime> _lastSeen = {};
+
+  // Whether a signal strength changed since the list was last published
+  bool _signalsChanged = false;
 
   // Scan subscription
   StreamSubscription<List<ScanResult>>? _scanSubscription;
 
+  StreamSubscription<bool>? _scanEndSubscription;
+
   // Optional timer for switching from service-filter scan to broad scan
   Timer? _scanFallbackTimer;
 
-  // Tracks scan timing and mode for diagnostics.
-  DateTime? _scanStartedAt;
-  bool _isFallbackScanActive = false;
-  bool _hasLoggedFirstDevice = false;
+  // Removes lobbies that are no longer heard
+  Timer? _expiryTimer;
+
+  // Identifies the latest scan, so that a stopped one cannot continue.
+  int _scanGeneration = 0;
 
   // Whether currently scanning
   bool _isScanning = false;
@@ -347,6 +369,9 @@ class BluetoothService {
   // Stream of discovered devices
   Stream<List<BleDeviceInfo>> get discoveredDevices =>
       _devicesController.stream;
+
+  // A scan ended by itself, after a timeout or an error
+  Stream<void> get scanEnded => _scanEndedController.stream;
 
   // Whether BLE is supported on this device
   Future<bool> get isSupported async {
@@ -390,108 +415,152 @@ class BluetoothService {
   Future<void> startScanning() async {
     if (_isScanning) return;
 
-    final isOn = await isBluetoothOn;
-    if (!isOn) {
-      throw const BleNotAvailableException('Bluetooth is not enabled');
-    }
-
     _isScanning = true;
+    final generation = ++_scanGeneration;
+    bool stopped() => generation != _scanGeneration;
     _discoveredDevices.clear();
-    _scanStartedAt = DateTime.now();
-    _isFallbackScanActive = Platform.isIOS;
-    _hasLoggedFirstDevice = false;
+    _lastSeen.clear();
+    _signalsChanged = false;
 
-    _scanSubscription = FlutterBluePlus.scanResults.listen(
-      _handleScanResults,
-      onError: _handleScanError,
-    );
+    try {
+      if (!await isBluetoothOn) {
+        throw const BleNotAvailableException('Bluetooth is not enabled');
+      }
+      if (stopped()) return;
+      // Without a running scan, onScanResults leaves out the results of the
+      // previous one. Those would list lobbies that closed long ago.
+      await FlutterBluePlus.stopScan();
+      if (stopped()) return;
+      _scanSubscription = FlutterBluePlus.onScanResults.listen(
+        _handleScanResults,
+        onError: _handleScanError,
+      );
 
-    if (Platform.isIOS) {
       Logger.debug(
-        'Starting compatibility-first broad scan on iOS',
+        _isIOS
+            ? 'Starting compatibility-first broad scan on iOS'
+            : 'Starting service-filtered scan',
         tag: 'BluetoothService',
       );
-      await FlutterBluePlus.startScan(
-        timeout: const Duration(seconds: BleConstants.scanTimeoutSeconds),
+      await _startPlatformScan(filtered: !_isIOS);
+      if (stopped()) return;
+      _watchScanEnd();
+      _expiryTimer = Timer.periodic(
+        _timings.lobbyGoneAfter ~/ 6,
+        (_) => _dropClosedLobbies(),
       );
-      _scanFallbackTimer?.cancel();
-      _scanFallbackTimer = null;
-    } else {
-      Logger.debug(
-        'Starting service-filtered scan (fallback in ${BleConstants.scanFallbackDelaySeconds}s)',
-        tag: 'BluetoothService',
-      );
-      await FlutterBluePlus.startScan(
-        withServices: [Guid(BleConstants.serviceUuid)],
-        timeout: const Duration(seconds: BleConstants.scanTimeoutSeconds),
-      );
-
-      _scheduleScanFallback();
+      if (!_isIOS) _scheduleScanFallback(generation);
+    } catch (_) {
+      // Whoever stopped this scan is not interested in its outcome.
+      if (stopped()) return;
+      _releaseScan();
+      rethrow;
     }
   }
 
-  void _scheduleScanFallback() {
-    _scanFallbackTimer?.cancel();
-    _scanFallbackTimer = Timer(
-      const Duration(seconds: BleConstants.scanFallbackDelaySeconds),
-      () async {
-        if (!_isScanning || _discoveredDevices.isNotEmpty) {
-          return;
-        }
-
-        try {
-          final elapsed = _scanStartedAt == null
-              ? null
-              : DateTime.now().difference(_scanStartedAt!).inMilliseconds;
-          Logger.debug(
-            'No devices found with service-filtered scan, retrying without service filter '
-            '(elapsed=${elapsed ?? -1}ms)',
-            tag: 'BluetoothService',
-          );
-          _isFallbackScanActive = true;
-          await FlutterBluePlus.stopScan();
-          await FlutterBluePlus.startScan(
-            timeout: const Duration(seconds: BleConstants.scanTimeoutSeconds),
-          );
-        } catch (e) {
-          Logger.warn(
-            'Failed to switch to scan fallback mode (${e.runtimeType})',
-            tag: 'BluetoothService',
-          );
-        }
-      },
+  // Reports every single advertisement, so that a lobby which stops
+  // advertising can be told from one that is still open.
+  Future<void> _startPlatformScan({required bool filtered}) {
+    return FlutterBluePlus.startScan(
+      withServices: [if (filtered) _chessService],
+      timeout: const Duration(seconds: BleConstants.scanTimeoutSeconds),
+      continuousUpdates: true,
+      oneByOne: true,
     );
+  }
+
+  void _scheduleScanFallback(int generation) {
+    _scanFallbackTimer = Timer(_timings.scanFallbackDelay, () async {
+      if (_discoveredDevices.isNotEmpty) return;
+
+      Logger.debug(
+        'No devices found with service-filtered scan, retrying without '
+        'service filter',
+        tag: 'BluetoothService',
+      );
+      try {
+        // Restarting ends the filtered scan, which is not the end of ours.
+        unawaited(_scanEndSubscription?.cancel());
+        _scanEndSubscription = null;
+        await _startPlatformScan(filtered: false);
+      } catch (error) {
+        Logger.warn(
+          'Failed to switch to scan fallback mode (${error.runtimeType})',
+          tag: 'BluetoothService',
+        );
+      }
+      // Also notices a scan that could not be started again.
+      if (generation == _scanGeneration) _watchScanEnd();
+    });
+  }
+
+  // The scan can end by itself: after its timeout, or with Bluetooth.
+  void _watchScanEnd() {
+    _scanEndSubscription = FlutterBluePlus.isScanning.listen((isRunning) {
+      if (!isRunning) _endScan('Scan ended');
+    });
   }
 
   void _handleScanResults(List<ScanResult> results) {
+    var listChanged = false;
     for (final result in results) {
-      final device = result.device;
-      final extracted = _extractDeviceName(result);
-      final name = extracted.name;
+      final id = result.device.remoteId.str;
+      final known = _discoveredDevices[id];
+      final name = _lobbyName(result, known?.name);
+      if (name == null) continue;
 
-      if (name.startsWith(BleConstants.deviceNamePrefix)) {
-        _discoveredDevices[device.remoteId.str] = BleDeviceInfo(
-          id: device.remoteId.str,
-          name: name,
-          rssi: result.rssi,
-          device: device,
-        );
-
-        if (!_hasLoggedFirstDevice) {
-          _hasLoggedFirstDevice = true;
-          final elapsed = _scanStartedAt == null
-              ? null
-              : DateTime.now().difference(_scanStartedAt!).inMilliseconds;
-          Logger.debug(
-            'First BTChess device discovered in ${elapsed ?? -1}ms '
-            '(scanMode=${_isFallbackScanActive ? 'fallback' : 'service-filtered'}, '
-            'nameSource=${extracted.source})',
-            tag: 'BluetoothService',
-          );
-        }
+      _lastSeen[id] = result.timeStamp;
+      if (known?.name == name && known?.rssi == result.rssi) continue;
+      _discoveredDevices[id] = BleDeviceInfo(
+        id: id,
+        name: name,
+        rssi: result.rssi,
+        device: result.device,
+      );
+      if (known?.name == name) {
+        _signalsChanged = true;
+      } else {
+        listChanged = true;
       }
     }
 
+    if (listChanged) _publishDevices();
+  }
+
+  // The name of the lobby that sent this advertisement, or null if it is not
+  // from an open lobby. The system also remembers the name of a phone that has
+  // stopped hosting, so that name alone proves nothing.
+  String? _lobbyName(ScanResult result, String? knownName) {
+    bool isLobbyName(String name) =>
+        name.startsWith(BleConstants.deviceNamePrefix);
+
+    final advertisement = result.advertisementData;
+    final advertisedName = advertisement.advName.trim();
+    if (isLobbyName(advertisedName)) return advertisedName;
+    if (!advertisement.serviceUuids.contains(_chessService)) return null;
+    // The name can arrive in a separate packet.
+    if (knownName != null) return knownName;
+    final systemName = result.device.platformName.trim();
+    return isLobbyName(systemName) ? systemName : null;
+  }
+
+  void _dropClosedLobbies() {
+    final now = DateTime.now();
+    final closed = [
+      for (final MapEntry(key: id, value: seen) in _lastSeen.entries)
+        if (now.difference(seen) > _timings.lobbyGoneAfter) id,
+    ];
+    for (final id in closed) {
+      _lastSeen.remove(id);
+      _discoveredDevices.remove(id);
+    }
+    // Signal strength changes all the time; once per check is often enough.
+    if (closed.isNotEmpty || _signalsChanged) _publishDevices();
+  }
+
+  void _publishDevices() {
+    _signalsChanged = false;
+    if (_devicesController.isClosed) return;
     _devicesController.add(_discoveredDevices.values.toList());
   }
 
@@ -525,22 +594,38 @@ class BluetoothService {
 
   void _handleScanError(Object error) {
     Logger.error('Scan error (${error.runtimeType})', tag: 'BluetoothService');
-    _isScanning = false;
+    _endScan('Scan failed');
+  }
+
+  void _endScan(String reason) {
+    if (!_isScanning) return;
+    Logger.debug(reason, tag: 'BluetoothService');
+    unawaited(stopScanning().catchError((Object _) {}));
+    if (!_scanEndedController.isClosed) _scanEndedController.add(null);
   }
 
   // Stops scanning
   Future<void> stopScanning() async {
     if (!_isScanning) return;
 
+    _releaseScan();
+    // Waits its turn behind a scan that is still starting.
     await FlutterBluePlus.stopScan();
+  }
+
+  // Ends our side at once: no timer or late result may act on this scan while
+  // the platform is still stopping it.
+  void _releaseScan() {
+    _scanGeneration++;
+    _isScanning = false;
     _scanFallbackTimer?.cancel();
     _scanFallbackTimer = null;
-    _scanStartedAt = null;
-    _isFallbackScanActive = false;
-    _hasLoggedFirstDevice = false;
-    await _scanSubscription?.cancel();
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    unawaited(_scanEndSubscription?.cancel());
+    _scanEndSubscription = null;
+    unawaited(_scanSubscription?.cancel());
     _scanSubscription = null;
-    _isScanning = false;
   }
 
   /// Starts a central/client connection attempt immediately.
@@ -1384,10 +1469,9 @@ class BluetoothService {
       unawaited(activeAttempt.cancel());
     }
     _activeCentralAttempt = null;
-    _scanFallbackTimer?.cancel();
-    _scanFallbackTimer = null;
-    stopScanning();
+    unawaited(stopScanning().catchError((Object _) {}));
     _peripheralManager.dispose();
     _devicesController.close();
+    _scanEndedController.close();
   }
 }

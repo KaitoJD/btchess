@@ -521,6 +521,29 @@ void main() {
       expect(manager.connectedClientId, 'peer-1');
     });
 
+    test('leaving stops an advertiser that did not stop earlier', () async {
+      peripheral.stopError = Exception('busy');
+      subscribe('peer-1');
+      await _settle();
+      expect(peripheral.advertising, isTrue);
+
+      peripheral.stopError = null;
+      await manager.stopAdvertising();
+      expect(peripheral.advertising, isFalse);
+    });
+
+    test('a lobby closed by Bluetooth does not come back with it', () async {
+      peripheral.emitBluetooth(false);
+      await manager.stopAdvertising();
+      peripheral.calls.clear();
+      peripheral.emitBluetooth(true);
+      await _settle();
+      peripheral.emitBluetooth(true);
+      await _settle();
+
+      expect(peripheral.calls, ['stopAdvertising']);
+    });
+
     test('stopping releases a ready peer, once', () async {
       subscribe('peer-1');
       await _settle();

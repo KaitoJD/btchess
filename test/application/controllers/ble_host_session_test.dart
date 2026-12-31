@@ -45,6 +45,7 @@ void main() {
     final service = MockBluetoothService();
     when(() => service.peripheralManager).thenReturn(manager);
     when(() => service.discoveredDevices).thenAnswer((_) => const Stream.empty());
+    when(() => service.scanEnded).thenAnswer((_) => const Stream.empty());
     when(() => service.adapterState).thenAnswer((_) => adapter.stream);
     when(() => service.isBluetoothOn).thenAnswer((_) async => isBluetoothOn);
     when(() => service.startAdvertising(any())).thenAnswer((call) async {

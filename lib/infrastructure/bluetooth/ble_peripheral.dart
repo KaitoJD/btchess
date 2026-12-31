@@ -75,6 +75,9 @@ class BlePeripheralManager {
   // Whether Bluetooth went off since the last initialization began
   bool _isBluetoothOff = false;
 
+  // Whether Bluetooth went off while a lobby was advertised
+  bool _wasAdvertisingWhenOff = false;
+
   // Whether the GATT server has been initialized
   bool _isInitialized = false;
 
@@ -339,8 +342,16 @@ class BlePeripheralManager {
   // Bluetooth is switched off. The next lobby initializes everything again.
   void _handleBleStateChange(bool isOn) {
     _isBluetoothOff = !isOn;
-    if (isOn) return;
+    if (isOn) {
+      // That lobby is closed. Make sure the system does not resume it.
+      if (_wasAdvertisingWhenOff && !_isAdvertising) {
+        unawaited(BlePeripheral.stopAdvertising().catchError((Object _) {}));
+      }
+      _wasAdvertisingWhenOff = false;
+      return;
+    }
 
+    if (_isAdvertising) _wasAdvertisingWhenOff = true;
     _isInitialized = false;
     _isAdvertising = false;
     _acceptingPeers = false;
@@ -374,15 +385,17 @@ class BlePeripheralManager {
   Future<void> _stopAdvertisingForReadyPeer() async {
     if (!_isAdvertising) return;
 
+    _acceptingPeers = false;
+    final attemptId = _setupAttemptId;
     try {
       await BlePeripheral.stopAdvertising();
     } catch (_) {
-      // A failed stop is harmless: the peer is already reserved and the
-      // native implementation rejects a second raw client.
-    } finally {
-      _isAdvertising = false;
-      _acceptingPeers = false;
+      // The lobby may still be visible. Leaving it as advertising makes
+      // [stopAdvertising] try again when the host leaves.
+      return;
     }
+    // A newer lobby has its own advertisement.
+    if (_setupAttemptId == attemptId) _isAdvertising = false;
   }
 
   void _resetSendDiagnostics() {
