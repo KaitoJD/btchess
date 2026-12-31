@@ -22,26 +22,33 @@ typedef OnClientDisconnected = void Function(String deviceId);
  * MOVE (write), STATE_NOTIFY (notify), and CONTROL (write + notify)
  */
 class BlePeripheralManager {
-  BlePeripheralManager();
+  BlePeripheralManager({
+    this.setupTimeout = const Duration(
+      milliseconds: TimingConstants.hostSetupTimeoutMs,
+    ),
+  });
+
+  /// How long a connected peer may hold the only slot without becoming ready.
+  final Duration setupTimeout;
 
   final MessageCodec _codec = const MessageCodec();
   bool _isAdvertising = false;
   bool _acceptingPeers = false;
   String? _advertisingGameName;
 
-  // A peer is deliberately kept separate from a protocol-ready client.  A
-  // system pairing prompt can tear down GATT, so treating the first raw
-  // connection callback as a game connection races the bond lifecycle.
+  // A peer is deliberately kept separate from a protocol-ready client: any LE
+  // link reaches the GATT server, but only an opponent subscribes to
+  // STATE_NOTIFY.  A pending peer always has a live link.  Bonding is never
+  // required, because nothing in the game service needs it.
   String? _pendingClientId;
   String? _connectedClientId;
-  bool _pendingLinkConnected = false;
-  bool _pendingBonded = false;
-  bool _pendingStateNotifySubscribed = false;
-  bool _bondingObserved = false;
   BleSetupPhase? _setupPhase;
   int _setupAttemptId = 0;
   Timer? _setupDeadlineTimer;
   HandshakeMessage? _earlyHandshake;
+
+  // Whether the ready client's transport listens to [messages] yet.
+  bool _transportListening = false;
 
   // Stream controller for incoming messages from the client
   final StreamController<BleMessage> _messageController =
@@ -56,7 +63,7 @@ class BlePeripheralManager {
       StreamController<String>.broadcast();
 
   // Fine-grained host setup transitions.  The controller uses these to keep
-  // the lobby open while the OS owns pairing and a reconnect is in progress.
+  // the lobby open while a peer is being set up.
   final StreamController<PeerSetupEvent> _setupEventsController =
       StreamController<PeerSetupEvent>.broadcast();
 
@@ -96,9 +103,8 @@ class BlePeripheralManager {
       await BlePeripheral.initialize();
       await _setupGattServer();
 
-      // Register every raw setup callback before advertising.  Android emits
-      // bond state independently from GATT connection state, and iOS exposes
-      // readiness through characteristic subscriptions instead.
+      // Register every raw setup callback before advertising.  Readiness comes
+      // from the subscription; bond state is only shown to the user.
       BlePeripheral.setWriteRequestCallback(_handleWriteRequest);
       BlePeripheral.setReadRequestCallback(_handleReadRequest);
       BlePeripheral.setConnectionStateChangeCallback(
@@ -326,7 +332,7 @@ class BlePeripheralManager {
       // while Android normally sends a raw connection callback first.  Begin
       // a provisional setup in either case, but never treat that write as a
       // game-ready connection.
-      _ensurePendingPeer(deviceId, inferredLinkConnected: true);
+      _ensurePendingPeer(deviceId);
 
       if (!_isActivePeer(deviceId)) {
         Logger.warn(
@@ -336,20 +342,24 @@ class BlePeripheralManager {
         return WriteRequestResult(status: 0x0D);
       }
 
-      if (_connectedClientId != deviceId) {
-        // A client can optimistically send its first HELLO before the Android
-        // bond callback or the CCCD write reaches us.  Buffer exactly one
-        // handshake and reject every other protocol message until readiness.
-        if (message is HandshakeMessage && _earlyHandshake == null) {
-          _earlyHandshake = message;
-          Logger.debug(
-            'Buffered early handshake (attempt=$_setupAttemptId, '
-            'phase=${_setupPhase?.name ?? 'unknown'})',
-            tag: 'BlePeripheralManager',
-          );
-          return WriteRequestResult(status: 0);
-        }
+      // A client can send its HELLO before the CCCD write reaches us, or right
+      // after it, while the host transport is still being created.  Buffer
+      // exactly one handshake until somebody listens.
+      final isReady = _connectedClientId == deviceId;
+      if (message is HandshakeMessage &&
+          _earlyHandshake == null &&
+          !(isReady && _transportListening)) {
+        _earlyHandshake = message;
+        Logger.debug(
+          'Buffered early handshake (attempt=$_setupAttemptId, '
+          'phase=${_setupPhase?.name ?? 'unknown'})',
+          tag: 'BlePeripheralManager',
+        );
+        return WriteRequestResult(status: 0);
+      }
 
+      // Reject every other protocol message until readiness.
+      if (!isReady) {
         Logger.warn(
           'Rejected ${message.runtimeType} before protocol readiness '
           '(attempt=$_setupAttemptId, phase=${_setupPhase?.name ?? 'unknown'})',
@@ -485,78 +495,46 @@ class BlePeripheralManager {
   }
 
   /// Handles a raw GATT link.  This is intentionally not the public
-  /// `clientConnected` event: a peer still has to finish pairing and subscribe
-  /// to STATE_NOTIFY before game protocol traffic is allowed.
+  /// `clientConnected` event: a peer still has to subscribe to STATE_NOTIFY
+  /// before game protocol traffic is allowed.
   void _handleRawLinkConnected(String deviceId) {
-    _ensurePendingPeer(deviceId, inferredLinkConnected: true);
-    if (!_isActivePeer(deviceId)) return;
-
-    _pendingLinkConnected = true;
-    if (_pendingBonded) {
-      _emitSetupPhase(BleSetupPhase.subscribing);
-    } else {
-      _emitSetupPhase(BleSetupPhase.pairing);
-    }
-    _promotePeerWhenReady();
+    _ensurePendingPeer(deviceId);
+    if (!_isUnfinishedPeer(deviceId)) return;
+    _emitSetupPhase(BleSetupPhase.subscribing);
   }
 
   void _handleRawLinkDisconnected(String deviceId) {
-    if (!_isActivePeer(deviceId)) return;
-
-    _pendingLinkConnected = false;
-    _pendingStateNotifySubscribed = false;
-    // A handshake belongs to the link it arrived on; the client sends a new
-    // one after reconnecting.
-    _earlyHandshake = null;
-
     if (_connectedClientId == deviceId) {
-      // A disconnect after protocol readiness is a real game disconnect and
-      // must retain the existing transport error behavior.
-      _connectedClientId = null;
-      _didDeferInitialHandshakeForward = false;
-      _clientDisconnectedController.add(deviceId);
+      _disconnectReadyClient(deviceId);
+    } else if (_pendingClientId == deviceId) {
+      // Release the slot at once.  The opponent may come back under the same or
+      // a new private address, and the advertiser is still running for it.
+      _emitSetupPhase(
+        BleSetupPhase.cancelled,
+        reason: 'Peer disconnected before setup finished',
+      );
       _clearPreReadyState();
-      return;
     }
-
-    // Bonding commonly drops the original GATT link.  Keep the attempt and
-    // its deadline alive; BOND_BONDED followed by a fresh connection and CCCD
-    // subscription will resume it without a Retry tap.
-    _emitSetupPhase(BleSetupPhase.awaitingReconnect);
   }
 
-  void _handleBondStateChange(String deviceId, BondState bondState) {
-    // Android can broadcast unrelated bond changes.  Only consume events for
-    // the peer that opened the current GATT setup attempt.
-    if (!_isActivePeer(deviceId)) return;
+  // A disconnect after protocol readiness is a real game disconnect.
+  void _disconnectReadyClient(String deviceId) {
+    _connectedClientId = null;
+    _didDeferInitialHandshakeForward = false;
+    _clientDisconnectedController.add(deviceId);
+    _clearPreReadyState();
+  }
 
-    switch (bondState) {
-      case BondState.bonding:
-        _bondingObserved = true;
-        _pendingBonded = false;
-        _emitSetupPhase(BleSetupPhase.pairing);
-        break;
-      case BondState.bonded:
-        _pendingBonded = true;
-        if (_pendingLinkConnected) {
-          _emitSetupPhase(BleSetupPhase.subscribing);
-        } else {
-          _emitSetupPhase(BleSetupPhase.awaitingReconnect);
-        }
-        _promotePeerWhenReady();
-        break;
-      case BondState.none:
-        // The plugin reports the link as lost before a failed or removed bond.
-        if (_bondingObserved || !_pendingLinkConnected) {
-          _failPendingSetup('Pairing was cancelled or rejected');
-        } else {
-          // This is the initial BOND_NONE emitted by Android just before
-          // createBond().  It is not a user rejection yet.
-          _pendingBonded = false;
-          _emitSetupPhase(BleSetupPhase.pairing);
-        }
-        break;
-    }
+  // Pairing is up to the operating system and only shown while it runs.  Its
+  // outcome decides nothing: a link that is really lost is reported as such.
+  void _handleBondStateChange(String deviceId, BondState bondState) {
+    if (!_isUnfinishedPeer(deviceId)) return;
+
+    _emitSetupPhase(
+      bondState == BondState.bonding
+          ? BleSetupPhase.pairing
+          : BleSetupPhase.subscribing,
+    );
   }
 
   void _handleCharacteristicSubscriptionChange(
@@ -567,54 +545,21 @@ class BlePeripheralManager {
   ) {
     if (!_isStateNotifyCharacteristic(characteristicId)) return;
 
-    // On Apple platforms a subscription is the first dependable signal that
-    // a central is interacting with our peripheral.  It also implies an
-    // active link and CoreBluetooth has completed any required pairing.
-    // An unsubscribe proves nothing: Android sends one after a lost link.
-    if (isSubscribed) {
-      _ensurePendingPeer(
-        deviceId,
-        inferredLinkConnected: true,
-        inferredBonded: !Platform.isAndroid,
-      );
-    }
-    if (!_isActivePeer(deviceId)) return;
-
-    _pendingStateNotifySubscribed = isSubscribed;
-    if (isSubscribed) {
-      if (_pendingBonded) {
-        _emitSetupPhase(BleSetupPhase.subscribing);
-      } else {
-        _emitSetupPhase(BleSetupPhase.pairing);
-      }
-      _promotePeerWhenReady();
-      return;
-    }
-
-    if (_connectedClientId == deviceId) {
+    if (!isSubscribed) {
       // Losing the required subscription after readiness makes the transport
       // unusable even if Android has not delivered its disconnect callback.
-      _connectedClientId = null;
-      _didDeferInitialHandshakeForward = false;
-      _clientDisconnectedController.add(deviceId);
-      _clearPreReadyState();
-    } else if (_pendingLinkConnected) {
-      _emitSetupPhase(BleSetupPhase.subscribing);
-    } else {
-      _emitSetupPhase(BleSetupPhase.awaitingReconnect);
-    }
-  }
-
-  void _ensurePendingPeer(
-    String deviceId, {
-    required bool inferredLinkConnected,
-    bool inferredBonded = false,
-  }) {
-    if (_pendingClientId == deviceId || _connectedClientId == deviceId) {
-      if (inferredLinkConnected) _pendingLinkConnected = true;
-      if (inferredBonded) _pendingBonded = true;
+      if (_connectedClientId == deviceId) _disconnectReadyClient(deviceId);
       return;
     }
+
+    // On Apple platforms a subscription is the first dependable signal that a
+    // central is interacting with our peripheral, so it may open the session.
+    _ensurePendingPeer(deviceId);
+    if (_isUnfinishedPeer(deviceId)) _promotePendingPeer(deviceId);
+  }
+
+  void _ensurePendingPeer(String deviceId) {
+    if (_isActivePeer(deviceId)) return;
 
     if (_pendingClientId != null || _connectedClientId != null) {
       Logger.warn(
@@ -635,19 +580,13 @@ class BlePeripheralManager {
 
     _setupAttemptId++;
     _pendingClientId = deviceId;
-    _pendingLinkConnected = inferredLinkConnected;
-    _pendingBonded = inferredBonded || !Platform.isAndroid;
-    _pendingStateNotifySubscribed = false;
-    _bondingObserved = false;
     _earlyHandshake = null;
     _emitSetupPhase(BleSetupPhase.connecting, force: true);
     _armSetupDeadline(_setupAttemptId);
 
     Logger.debug(
       'Started host BLE setup attempt=$_setupAttemptId '
-      '(role=host, platform=${Platform.operatingSystem}, '
-      'link=${_pendingLinkConnected ? 'connected' : 'waiting'}, '
-      'bond=${_pendingBonded ? 'bonded' : 'pending'})',
+      '(role=host, platform=${Platform.operatingSystem})',
       tag: 'BlePeripheralManager',
     );
   }
@@ -655,19 +594,14 @@ class BlePeripheralManager {
   bool _isActivePeer(String deviceId) =>
       deviceId == _pendingClientId || deviceId == _connectedClientId;
 
+  // Setup callbacks for a ready client must not emit a phase during the game.
+  bool _isUnfinishedPeer(String deviceId) =>
+      deviceId == _pendingClientId && _connectedClientId == null;
+
   bool _isStateNotifyCharacteristic(String characteristicId) =>
       characteristicId.toLowerCase() == _stateNotifyCharUuid.toLowerCase();
 
-  void _promotePeerWhenReady() {
-    final peerId = _pendingClientId;
-    if (peerId == null ||
-        _connectedClientId != null ||
-        !_pendingBonded ||
-        !_pendingLinkConnected ||
-        !_pendingStateNotifySubscribed) {
-      return;
-    }
-
+  void _promotePendingPeer(String peerId) {
     _setupDeadlineTimer?.cancel();
     _setupDeadlineTimer = null;
     _connectedClientId = peerId;
@@ -676,14 +610,16 @@ class BlePeripheralManager {
     unawaited(_stopAdvertisingForReadyPeer());
   }
 
-  /// Delivers a handshake that arrived before the peer was ready, at most once.
+  /// Delivers a handshake that arrived before anybody listened, at most once.
   ///
   /// [messages] is a broadcast stream and drops events nobody hears, so the
   /// host transport calls this once its own consumer is listening.
   void deliverEarlyHandshake() {
     final peerId = _connectedClientId;
+    if (peerId == null) return;
+    _transportListening = true;
     final handshake = _earlyHandshake;
-    if (peerId == null || handshake == null) return;
+    if (handshake == null) return;
     _earlyHandshake = null;
     final attemptId = _setupAttemptId;
 
@@ -712,10 +648,14 @@ class BlePeripheralManager {
   void _armSetupDeadline(int attemptId) {
     _setupDeadlineTimer?.cancel();
     _setupDeadlineTimer = Timer(
-      const Duration(milliseconds: TimingConstants.pairingSetupTimeoutMs),
+      setupTimeout,
       () {
         if (_setupAttemptId != attemptId || _connectedClientId != null) return;
-        _failPendingSetup('Pairing and reconnect timed out');
+        _failPendingSetup(
+          _setupPhase == BleSetupPhase.pairing
+              ? 'Pairing timed out'
+              : 'Connection setup timed out',
+        );
       },
     );
   }
@@ -731,8 +671,8 @@ class BlePeripheralManager {
     );
     _emitSetupPhase(BleSetupPhase.failed, reason: reason, force: true);
     // Invalidate native peer generation before accepting the next opponent.
-    // Merely keeping the advertiser running would allow a late BOND_BONDED or
-    // reconnect callback from this failed attempt to become a fresh session.
+    // Restarting the advertiser also frees the native slot, which this peer's
+    // link would otherwise keep.
     _acceptingPeers = false;
     _clearPreReadyState();
     unawaited(_restartAdvertisingAfterSetupFailure());
@@ -760,11 +700,8 @@ class BlePeripheralManager {
     _setupDeadlineTimer?.cancel();
     _setupDeadlineTimer = null;
     _pendingClientId = null;
-    _pendingLinkConnected = false;
-    _pendingBonded = false;
-    _pendingStateNotifySubscribed = false;
-    _bondingObserved = false;
     _earlyHandshake = null;
+    _transportListening = false;
   }
 
   void _resetSetupState({required bool emitCancelled}) {

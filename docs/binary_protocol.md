@@ -424,9 +424,11 @@ Receivers should validate the `msg_type` byte before parsing the rest of the mes
 
 ## 11. Security Considerations
 
+BTChess neither requires nor requests BLE pairing (bonding), and no characteristic needs an encrypted link. **Game traffic is therefore sent unencrypted and unauthenticated**, unless the two phones happen to be bonded already, in which case the operating system encrypts the link by itself. The protocol only carries chess moves and game control messages; do not add private data to it without adding protection first.
+
 | Concern          | Mitigation                                   |
 |------------------|----------------------------------------------|
-| Eavesdropping    | Require BLE pairing (LE Secure Connections)  |
+| Eavesdropping    | None by default; only bonded phones encrypt  |
 | Replay attacks   | Session-scoped msg_id + dedupe cache         |
 | Spam/DoS         | Rate limiting (see section 11)               |
-| MITM             | BLE pairing with numeric comparison          |
+| MITM             | None by default; the peer is not verified    |

@@ -33,6 +33,9 @@ class BleSetupTimings {
     this.firstLink = const Duration(
       milliseconds: TimingConstants.connectionRecoveryBudgetMs,
     ),
+    this.pairingWait = const Duration(
+      milliseconds: TimingConstants.pairingWaitTimeoutMs,
+    ),
     this.pairingReconnect = const Duration(
       milliseconds: TimingConstants.pairingReconnectTimeoutMs,
     ),
@@ -52,6 +55,7 @@ class BleSetupTimings {
 
   final Duration setup;
   final Duration firstLink;
+  final Duration pairingWait;
   final Duration pairingReconnect;
   final Duration pairingObservation;
   final Duration retryDelay;
@@ -61,9 +65,10 @@ class BleSetupTimings {
 
 /// Owns one central-side connect/pair/reconnect attempt.
 ///
-/// Pairing belongs to Android/iOS system UI.  This object only observes its
-/// progress, pauses app-level GATT work while it is in progress, and makes
-/// late callbacks harmless once the user cancels or a newer attempt starts.
+/// BTChess never needs or requests pairing, but the system or an older host may
+/// start it.  This object only observes its progress, pauses app-level GATT
+/// work for a bounded time while it is in progress, and makes late callbacks
+/// harmless once the user cancels or a newer attempt starts.
 class BleConnectionAttempt {
   BleConnectionAttempt({
     required this.id,
@@ -79,7 +84,7 @@ class BleConnectionAttempt {
           milliseconds: TimingConstants.connectionSetupTimeoutMs,
         ),
       );
-      fail(error, reason: 'setup deadline elapsed');
+      fail(error, reason: timeoutReason);
     });
     // The controller normally awaits [connection], while callers that only
     // render phaseStream may never subscribe to [result].  Mark both internal
@@ -106,6 +111,28 @@ class BleConnectionAttempt {
   BleSetupPhase? _phase;
   BleConnection? _preparedConnection;
   bool _cancelled = false;
+
+  // The latest result of a pairing that ran during this attempt, if any.
+  BluetoothBondState? _observedPairing;
+  bool _isBonded = false;
+  int _linkCount = 0;
+
+  /// Explains a setup or handshake timeout, blaming pairing only if it was
+  /// actually seen to be unfinished or refused.
+  String get timeoutReason {
+    if (_observedPairing == BluetoothBondState.bonding) {
+      return 'Pairing timed out';
+    }
+    if (_observedPairing == BluetoothBondState.none) return pairingRejected;
+    // Phones that were paired earlier encrypt by themselves. If the other one
+    // has lost its key, Android 16 drops every link shortly after it opens.
+    if (_isBonded && _linkCount > 2) return stalePairing;
+    return 'Connection setup timed out';
+  }
+
+  static const String pairingRejected = 'Pairing was cancelled or rejected';
+  static const String stalePairing =
+      'Stale pairing information. Forget this device on both phones, then scan again.';
 
   /// Receives every meaningful setup phase for this attempt.
   Stream<PeerSetupEvent> get phaseStream => _phaseController.stream;
@@ -564,12 +591,15 @@ class BluetoothService {
     var linkGeneration = 0;
     var pairingInProgress = false;
     var pairingWasObserved = false;
+    var pairingRefusals = 0;
+    var observedLinkGeneration = 0;
     DateTime? lastStaleHandleRescanAt;
-    Completer<BluetoothBondState>? pairingOutcome;
+    Completer<void>? pairingSettled;
 
     void updateLinkState({required bool connected}) {
       if (connected && !linkConnected) {
         linkGeneration++;
+        attempt._linkCount = linkGeneration;
       }
       linkConnected = connected;
       hasEverConnected = hasEverConnected || connected;
@@ -657,7 +687,11 @@ class BluetoothService {
       device = replacement.device;
       updateLinkState(connected: false);
       pairingInProgress = false;
-      pairingOutcome = null;
+      pairingSettled = null;
+      if (attempt._observedPairing == BluetoothBondState.bonding) {
+        // The state of the new handle is not the outcome of this pairing.
+        attempt._observedPairing = null;
+      }
 
       linkSubscription = device.connectionState.listen((connectionState) {
         if (!attempt.isActive) return;
@@ -680,23 +714,26 @@ class BluetoothService {
       if (_isAndroid) {
         bondSubscription = device.bondState.listen((bondState) {
           if (!attempt.isActive) return;
+          attempt._isBonded = bondState == BluetoothBondState.bonded;
 
           if (bondState == BluetoothBondState.bonding) {
             pairingWasObserved = true;
+            attempt._observedPairing = bondState;
             if (!pairingInProgress) {
               pairingInProgress = true;
-              pairingOutcome = Completer<BluetoothBondState>();
+              pairingSettled = Completer<void>();
             }
             attempt.reportPhase(BleSetupPhase.pairing);
             return;
           }
 
-          if (!pairingInProgress) return;
+          // The stream starts with the current state, which is no outcome.
+          if (attempt._observedPairing != BluetoothBondState.bonding) return;
+          attempt._observedPairing = bondState;
+          if (bondState == BluetoothBondState.none) pairingRefusals++;
           pairingInProgress = false;
-          final outcome = pairingOutcome;
-          if (outcome != null && !outcome.isCompleted) {
-            outcome.complete(bondState);
-          }
+          pairingSettled?.complete();
+          pairingSettled = null;
 
           if (bondState == BluetoothBondState.bonded && !linkConnected) {
             attempt.reportPhase(
@@ -754,7 +791,7 @@ class BluetoothService {
             await awaitForAttempt<void>(
               device.connect(
                 license: License.nonprofit,
-                // Do not let connect request MTU before bond state has settled.
+                // MTU is requested later, once any system pairing has settled.
                 mtu: null,
                 timeout: Duration(milliseconds: remainingMs),
               ),
@@ -815,7 +852,8 @@ class BluetoothService {
       } catch (error) {
         // The window can run out inside a connect call, a rescan or a retry
         // delay. Whichever it was, a paired peer that never came back points to
-        // a stale bond. The overall setup deadline is not evidence of that.
+        // a stale bond, and one that left after a refusal wants the pairing.
+        // The overall setup deadline is not evidence of either.
         final windowExpired =
             reconnectDeadline != null &&
             reconnectDeadline.isBefore(attempt.deadline) &&
@@ -826,6 +864,7 @@ class BluetoothService {
             !_isRecoverableConnectFailure(error)) {
           rethrow;
         }
+        if (pairingRefusals > 0) throw _pairingRejectedError;
         if (pairingWasObserved) {
           throw BleTimeoutException(
             _reconnectAfterPairingExpired,
@@ -845,37 +884,45 @@ class BluetoothService {
     Future<void> waitForPairingAndUsableLink() async {
       ensureAttemptActive();
       if (_isAndroid) {
-        // The peripheral initiates createBond asynchronously after the raw
-        // link arrives.  Give its BOND_BONDING callback a small observation
-        // window before any app-level MTU/discovery/subscribe operation.
-        await delayForAttempt(_timings.pairingObservation);
-
-        if (pairingInProgress) {
-          attempt.reportPhase(BleSetupPhase.pairing);
-          final result = await awaitForAttempt<BluetoothBondState>(
-            pairingOutcome!.future,
-          );
-          if (result != BluetoothBondState.bonded) {
-            throw const BleConnectionException(
-              'Pairing was cancelled or rejected. Confirm the code on both devices and retry.',
-            );
-          }
+        // An older host, or the system for phones that were paired before, can
+        // start pairing just after the link opens. Look for that once per link,
+        // before any app-level MTU/discovery/subscribe operation.
+        if (observedLinkGeneration != linkGeneration) {
+          observedLinkGeneration = linkGeneration;
+          await delayForAttempt(_timings.pairingObservation);
         }
+
+        final settled = pairingSettled;
+        if (pairingInProgress && settled != null) {
+          attempt.reportPhase(BleSetupPhase.pairing);
+          await awaitForAttempt<void>(
+            settled.future.timeout(
+              _timings.pairingWait,
+              onTimeout: () {
+                // The game does not need the bond, so carry on without it.
+                pairingInProgress = false;
+                Logger.warn(
+                  'BLE setup attempt=${attempt.id} stopped waiting for pairing',
+                  tag: 'BluetoothService',
+                );
+              },
+            ),
+          );
+        }
+        // One refusal is fine if the link still works or can be reopened. A
+        // host that asks again insists on pairing.
+        if (pairingRefusals > 1) throw _pairingRejectedError;
       }
 
       if (linkConnected && device.isConnected) return;
 
-      final reconnectDeadline = DateTime.now().add(_timings.pairingReconnect);
       await connectLink(
         reconnecting: hasEverConnected || pairingWasObserved,
-        reconnectDeadline: reconnectDeadline,
+        reconnectDeadline: DateTime.now().add(_timings.pairingReconnect),
       );
 
-      // A reconnect after BOND_BONDED always starts with fresh discovery and
-      // characteristic handles.  If pairing re-enters meanwhile, wait again.
-      if (_isAndroid && pairingInProgress) {
-        await waitForPairingAndUsableLink();
-      }
+      // Pairing can start again on the new link.
+      if (_isAndroid) await waitForPairingAndUsableLink();
     }
 
     Future<BleConnection> initializeFreshGatt() async {
@@ -983,7 +1030,7 @@ class BluetoothService {
         attempt.fail(
           normalized,
           stackTrace: stackTrace,
-          reason: _failureReason(error),
+          reason: _failureReason(attempt, error),
         );
       }
     } finally {
@@ -1030,13 +1077,16 @@ class BluetoothService {
     }
 
     // Android needs this extra allowance for a service discovery operation
-    // interrupted by an asynchronously created bond.
+    // interrupted by a bond that the system or an older host created.
     return pairingWasObserved || !linkConnected;
   }
 
-  bool _isPairingRejected(Object error) {
-    return error.toString().toLowerCase().contains('pairing was cancelled');
-  }
+  static const _pairingRejectedError = BleConnectionException(
+    'Pairing was cancelled or rejected. Confirm the code on both devices and retry.',
+  );
+
+  bool _isPairingRejected(Object error) =>
+      identical(error, _pairingRejectedError);
 
   bool _isBluetoothOff(String lowerCaseError) {
     return lowerCaseError.contains('bluetooth is not enabled') ||
@@ -1193,11 +1243,11 @@ class BluetoothService {
     ]);
   }
 
-  String _failureReason(Object error) {
+  String _failureReason(BleConnectionAttempt attempt, Object error) {
     if (_isReconnectWindowExpired(error)) {
-      return 'Stale pairing information. Forget this device on both phones, then scan again.';
+      return BleConnectionAttempt.stalePairing;
     }
-    if (_isPairingRejected(error)) return 'pairing was rejected or cancelled';
+    if (_isPairingRejected(error)) return BleConnectionAttempt.pairingRejected;
     if (error is BleTimeoutException && error.message == _hostUnreachable) {
       return _hostUnreachable;
     }
@@ -1205,7 +1255,7 @@ class BluetoothService {
     if (text.contains('permission')) return 'Bluetooth permissions not granted';
     if (_isBluetoothOff(text)) return 'Bluetooth is turned off';
     if (error is BleTimeoutException || error is TimeoutException) {
-      return 'setup timed out';
+      return attempt.timeoutReason;
     }
     if (error is BleDisconnectedException) return 'GATT link disconnected';
     return 'setup failed (${error.runtimeType})';

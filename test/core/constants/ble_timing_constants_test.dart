@@ -12,12 +12,25 @@ void main() {
       expect(TimingConstants.handshakeTimeoutMs, 45000);
     });
 
-    test('keeps pairing and reconnect inside the shared setup deadline', () {
-      expect(TimingConstants.pairingSetupTimeoutMs, 90000);
+    test('keeps pairing and reconnect inside the client setup deadline', () {
+      expect(TimingConstants.connectionSetupTimeoutMs, 90000);
       expect(TimingConstants.pairingReconnectTimeoutMs, 30000);
       expect(
-        TimingConstants.pairingReconnectTimeoutMs,
-        lessThan(TimingConstants.pairingSetupTimeoutMs),
+        TimingConstants.pairingWaitTimeoutMs +
+            TimingConstants.pairingReconnectTimeoutMs,
+        lessThan(TimingConstants.connectionSetupTimeoutMs),
+      );
+    });
+
+    test('lets a client finish waiting for pairing before the host gives up',
+        () {
+      expect(
+        TimingConstants.hostSetupTimeoutMs,
+        greaterThan(TimingConstants.pairingWaitTimeoutMs),
+      );
+      expect(
+        TimingConstants.hostSetupTimeoutMs,
+        lessThan(TimingConstants.connectionSetupTimeoutMs),
       );
     });
   });

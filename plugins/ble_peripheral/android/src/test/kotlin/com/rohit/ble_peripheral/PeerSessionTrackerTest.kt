@@ -8,134 +8,122 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal class PeerSessionTrackerTest {
-    @Test
-    fun unpairedPeerIsRetainedAcrossPairingDisconnectAndReconnect() {
-        val tracker = PeerSessionTracker()
+    private val tracker = PeerSessionTracker()
 
-        val connected = tracker.onLinkConnected("peer-a", PeerBondState.NONE)
-        val initial = assertNotNull(connected.snapshot)
+    private fun connect(address: String, bond: PeerBondState = PeerBondState.NONE) =
+        tracker.onLinkConnected(address, bond)
+
+    private fun subscribe(address: String) =
+        tracker.onSubscriptionChanged(address, "state-notify", true)
+
+    @Test
+    fun unbondedSubscribedPeerIsReadyAndSurvivesAStoppedAdvertisement() {
+        val connected = connect("peer-a")
         assertTrue(connected.accepted)
         assertTrue(connected.connectionChanged)
-        assertTrue(connected.shouldCreateBond)
-        assertTrue(tracker.markBondRequested("peer-a", initial.generation))
+        assertFalse(connected.snapshot!!.isReadyFor("state-notify"))
 
-        val bonding = tracker.onBondStateChanged("peer-a", PeerBondState.BONDING)
-        assertFalse(bonding.pairingFailed)
-        assertEquals(PeerBondState.BONDING, bonding.snapshot?.bondState)
-
-        val disconnected = tracker.onLinkDisconnected(
-            address = "peer-a",
-            keepBondedPeerForReconnect = true,
-        )
-        assertTrue(disconnected.accepted)
-        assertTrue(disconnected.retainedForReconnect)
-        assertFalse(disconnected.snapshot!!.linkConnected)
-
-        val bonded = tracker.onBondStateChanged("peer-a", PeerBondState.BONDED)
-        assertFalse(bonded.pairingFailed)
-        assertEquals(PeerBondState.BONDED, bonded.snapshot?.bondState)
-
-        val reconnected = tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        assertTrue(reconnected.accepted)
-        assertEquals(initial.generation, reconnected.snapshot?.generation)
-        assertFalse(reconnected.shouldCreateBond)
-
-        val subscription = tracker.onSubscriptionChanged(
-            address = "peer-a",
-            characteristicId = "state-notify",
-            isSubscribed = true,
-        )
-        assertTrue(subscription.accepted)
+        val subscription = subscribe("peer-a")
         assertTrue(subscription.changed)
-        assertTrue(subscription.snapshot!!.isReadyFor("state-notify"))
+        assertTrue(subscription.snapshot!!.isReadyFor("STATE-NOTIFY"))
+        assertFalse(subscribe("peer-a").changed)
+
+        assertNull(tracker.clearIfNotReadyFor("state-notify"))
+        assertTrue(tracker.isCurrentConnected("peer-a", connected.snapshot!!.generation))
     }
 
     @Test
-    fun existingBondDoesNotRequestPairingAndKeepsTheSameSessionOnReconnect() {
-        val tracker = PeerSessionTracker()
+    fun noBondChangeEndsOrDowngradesAReadySession() {
+        val generation = connect("peer-a", PeerBondState.BONDED).snapshot!!.generation
+        subscribe("peer-a")
 
-        val connected = tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        assertTrue(connected.accepted)
-        assertFalse(connected.shouldCreateBond)
-        val initialGeneration = connected.snapshot!!.generation
-
-        val subscribed = tracker.onSubscriptionChanged("peer-a", "state-notify", true)
-        assertTrue(subscribed.changed)
-        assertFalse(tracker.onSubscriptionChanged("peer-a", "state-notify", true).changed)
-
-        val disconnected = tracker.onLinkDisconnected("peer-a", keepBondedPeerForReconnect = true)
-        assertTrue(disconnected.retainedForReconnect)
-        assertEquals(setOf("state-notify"), disconnected.subscriptionsToClear)
-
-        val reconnected = tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        assertEquals(initialGeneration, reconnected.snapshot?.generation)
-        assertTrue(reconnected.snapshot!!.linkConnected)
-        assertTrue(reconnected.snapshot!!.subscriptions.isEmpty())
+        listOf(
+            PeerBondState.NONE,
+            PeerBondState.BONDING,
+            PeerBondState.NONE,
+            PeerBondState.BONDING,
+            PeerBondState.BONDED,
+        ).forEach { state ->
+            val changed = assertNotNull(tracker.onBondStateChanged("peer-a", state))
+            assertEquals(state, changed.bondState)
+            assertTrue(changed.isReadyFor("state-notify"))
+            assertTrue(tracker.isCurrentConnected("peer-a", generation))
+        }
+        assertNull(tracker.clearIfNotReadyFor("state-notify"))
     }
 
     @Test
-    fun subscriptionBeforeBondIsTrackedButCannotMakeThePeerReady() {
-        val tracker = PeerSessionTracker()
-        val connected = tracker.onLinkConnected("peer-a", PeerBondState.NONE)
-        assertTrue(tracker.markBondRequested("peer-a", connected.snapshot!!.generation))
-
-        val subscription = tracker.onSubscriptionChanged("peer-a", "state-notify", true)
-        assertTrue(subscription.changed)
-        assertFalse(subscription.snapshot!!.isReadyFor("state-notify"))
-
-        tracker.onBondStateChanged("peer-a", PeerBondState.BONDING)
-        val bonded = tracker.onBondStateChanged("peer-a", PeerBondState.BONDED)
-        assertTrue(bonded.snapshot!!.isReadyFor("state-notify"))
+    fun repeatedOrForeignBondBroadcastsAreNotForwarded() {
+        assertNull(tracker.onBondStateChanged("peer-a", PeerBondState.BONDING))
+        connect("peer-a")
+        assertNull(tracker.onBondStateChanged("peer-a", PeerBondState.NONE))
+        assertNull(tracker.onBondStateChanged("peer-b", PeerBondState.BONDING))
+        assertEquals(PeerBondState.NONE, tracker.snapshot()!!.bondState)
     }
 
     @Test
-    fun rejectedPairingClearsThePeerAndRejectsLateCallbacks() {
-        val tracker = PeerSessionTracker()
+    fun aDisconnectAlwaysFreesTheSlotAndIsReportedOnce() {
+        PeerBondState.entries.forEach { bond ->
+            listOf("same", "other").forEach { next ->
+                val first = connect("same", bond).snapshot!!
+                subscribe("same")
 
-        val connected = tracker.onLinkConnected("peer-a", PeerBondState.NONE)
-        val generation = connected.snapshot!!.generation
-        assertTrue(tracker.markBondRequested("peer-a", generation))
-        assertFalse(tracker.onBondStateChanged("peer-a", PeerBondState.BONDING).pairingFailed)
+                val lost = assertNotNull(tracker.onLinkDisconnected("same"))
+                assertEquals(setOf("state-notify"), lost.subscriptions)
+                assertNull(tracker.snapshot())
+                assertNull(tracker.onLinkDisconnected("same"))
 
-        val rejected = tracker.onBondStateChanged("peer-a", PeerBondState.NONE)
-        assertTrue(rejected.pairingFailed)
-        assertNull(tracker.snapshot())
-        assertFalse(tracker.onBondStateChanged("peer-a", PeerBondState.BONDED).accepted)
-
-        val nextPeer = tracker.onLinkConnected("peer-b", PeerBondState.BONDED)
-        assertTrue(nextPeer.accepted)
-        assertTrue(nextPeer.snapshot!!.generation > generation)
+                val second = connect(next)
+                assertTrue(second.accepted)
+                assertTrue(second.connectionChanged)
+                assertTrue(second.snapshot!!.generation > first.generation)
+                // CCCD values belong to one physical link.
+                assertTrue(second.snapshot!!.subscriptions.isEmpty())
+                tracker.onLinkDisconnected(next)
+            }
+        }
     }
 
     @Test
-    fun aSecondPeerIsRejectedUntilTheCurrentSessionIsReleased() {
-        val tracker = PeerSessionTracker()
-        val first = tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        assertTrue(first.accepted)
-        tracker.onSubscriptionChanged("peer-a", "state-notify", true)
+    fun aRepeatedConnectedCallbackKeepsTheSession() {
+        val first = connect("peer-a").snapshot!!
+        subscribe("peer-a")
 
-        val second = tracker.onLinkConnected("peer-b", PeerBondState.BONDED)
-        assertFalse(second.accepted)
-
-        val released = tracker.onLinkDisconnected("peer-a", keepBondedPeerForReconnect = false)
-        assertFalse(released.retainedForReconnect)
-        assertTrue(tracker.onLinkConnected("peer-b", PeerBondState.BONDED).accepted)
+        val again = tracker.onLinkConnected("peer-a", PeerBondState.NONE, acceptNewPeer = false)
+        assertTrue(again.accepted)
+        assertFalse(again.connectionChanged)
+        assertEquals(first.generation, again.snapshot!!.generation)
+        assertTrue(again.snapshot!!.isReadyFor("state-notify"))
     }
 
     @Test
-    fun cancellingAnUnfinishedAttemptInvalidatesLateBondCallbacks() {
-        val tracker = PeerSessionTracker()
-        val connected = tracker.onLinkConnected("peer-a", PeerBondState.NONE)
-        assertTrue(tracker.markBondRequested("peer-a", connected.snapshot!!.generation))
+    fun aBusyRejectedLinkCanBeClaimedOnceTheSlotIsFree() {
+        connect("peer-a")
+        assertTrue(connect("peer-b").rejectedBecauseBusy)
+        assertNull(tracker.claimIgnoredLink("peer-b", PeerBondState.NONE, acceptNewPeer = true))
 
-        assertNotNull(tracker.clearIfNotReadyFor("state-notify"))
-        assertFalse(tracker.onBondStateChanged("peer-a", PeerBondState.BONDED).accepted)
+        tracker.onLinkDisconnected("peer-a")
+        val claimed = tracker.claimIgnoredLink("peer-b", PeerBondState.NONE, acceptNewPeer = true)
+        assertTrue(claimed!!.accepted)
+        assertTrue(claimed.connectionChanged)
+        assertTrue(subscribe("peer-b").snapshot!!.isReadyFor("state-notify"))
+    }
+
+    @Test
+    fun lateCallbacksOfAnOldPeerLeaveTheNextSessionAlone() {
+        connect("peer-a")
+        tracker.clear()
+        val next = connect("peer-b").snapshot!!
+
+        assertNull(tracker.onLinkDisconnected("peer-a"))
+        assertNull(tracker.onBondStateChanged("peer-a", PeerBondState.BONDED))
+        assertFalse(subscribe("peer-a").accepted)
+        assertTrue(tracker.isCurrentConnected("peer-b", next.generation))
     }
 
     @Test
     fun controlOnlySubscriptionDoesNotPreserveAStoppedAttempt() {
-        val tracker = PeerSessionTracker()
-        tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
+        connect("peer-a", PeerBondState.BONDED)
         tracker.onSubscriptionChanged("peer-a", "control-notify", true)
 
         assertNotNull(tracker.clearIfNotReadyFor("state-notify"))
@@ -143,85 +131,32 @@ internal class PeerSessionTrackerTest {
     }
 
     @Test
-    fun staleBondingCallbackCannotDowngradeAnAlreadyBondedPeer() {
-        val tracker = PeerSessionTracker()
-        tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
+    fun anAbandonedLinkThatStaysUpCanBeClaimedByTheNextAdvertisement() {
+        val first = connect("peer-a").snapshot!!
+        assertNotNull(tracker.clearIfNotReadyFor("state-notify"))
+        assertNull(tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = false))
 
-        val stale = tracker.onBondStateChanged("peer-a", PeerBondState.BONDING)
-        assertTrue(stale.accepted)
-        assertFalse(stale.stateChanged)
-        assertEquals(PeerBondState.BONDED, stale.snapshot?.bondState)
-    }
-
-    @Test
-    fun losingTheBondOnALiveLinkReportsTheLinkLossOnce() {
-        val tracker = PeerSessionTracker()
-        tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        tracker.onSubscriptionChanged("peer-a", "state-notify", true)
-
-        val lost = tracker.onBondStateChanged("peer-a", PeerBondState.NONE)
-        assertTrue(lost.pairingFailed)
-        assertTrue(lost.linkLost)
-        assertEquals(setOf("state-notify"), lost.subscriptionsToClear)
-
-        // The stack's own callbacks for the same link must not report it again.
-        assertFalse(tracker.onLinkDisconnected("peer-a", true).accepted)
-        assertFalse(tracker.onBondStateChanged("peer-a", PeerBondState.NONE).accepted)
-    }
-
-    @Test
-    fun failedPairingAfterTheLinkDroppedDoesNotReportTheLinkAgain() {
-        val tracker = PeerSessionTracker()
-        tracker.onLinkConnected("peer-a", PeerBondState.NONE)
-        tracker.onBondStateChanged("peer-a", PeerBondState.BONDING)
-        assertTrue(tracker.onLinkDisconnected("peer-a", true).connectionChanged)
-
-        val rejected = tracker.onBondStateChanged("peer-a", PeerBondState.NONE)
-        assertTrue(rejected.pairingFailed)
-        assertFalse(rejected.linkLost)
-    }
-
-    @Test
-    fun lateDisconnectOfAFailedPeerLeavesTheNextSessionAlone() {
-        val tracker = PeerSessionTracker()
-        tracker.onLinkConnected("peer-a", PeerBondState.BONDED)
-        tracker.onBondStateChanged("peer-a", PeerBondState.NONE)
-        val next = tracker.onLinkConnected("peer-b", PeerBondState.BONDED).snapshot!!
-
-        assertFalse(tracker.onLinkDisconnected("peer-a", true).accepted)
-        assertTrue(tracker.isCurrentConnected("peer-b", next.generation))
+        val claimed = tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = true)
+        assertTrue(claimed!!.snapshot!!.generation > first.generation)
     }
 
     @Test
     fun linkIsIgnoredWithoutBeingRejectedWhenNoPeerIsWanted() {
-        val tracker = PeerSessionTracker()
         val watch = tracker.onLinkConnected("watch", PeerBondState.BONDED, acceptNewPeer = false)
         assertFalse(watch.accepted)
         assertFalse(watch.rejectedBecauseBusy)
         assertNull(tracker.snapshot())
 
-        assertTrue(tracker.onLinkConnected("peer-a", PeerBondState.BONDED).accepted)
+        assertTrue(connect("peer-a").accepted)
         // During a game a new unrelated link is ignored, not disconnected.
         val other = tracker.onLinkConnected("other", PeerBondState.NONE, acceptNewPeer = false)
         assertFalse(other.rejectedBecauseBusy)
         // While advertising, a second peer is turned away.
-        assertTrue(tracker.onLinkConnected("peer-b", PeerBondState.NONE).rejectedBecauseBusy)
-    }
-
-    @Test
-    fun currentPeerCanReconnectEvenWhenNoNewPeerIsWanted() {
-        val tracker = PeerSessionTracker()
-        val first = tracker.onLinkConnected("peer-a", PeerBondState.BONDED).snapshot!!
-        tracker.onLinkDisconnected("peer-a", keepBondedPeerForReconnect = true)
-
-        val again = tracker.onLinkConnected("peer-a", PeerBondState.BONDED, acceptNewPeer = false)
-        assertTrue(again.accepted)
-        assertEquals(first.generation, again.snapshot?.generation)
+        assertTrue(connect("peer-b").rejectedBecauseBusy)
     }
 
     @Test
     fun ignoredLinkIsClaimedOnlyWhileAPeerIsWantedAndTheSlotIsFree() {
-        val tracker = PeerSessionTracker()
         tracker.onLinkConnected("peer-a", PeerBondState.NONE, acceptNewPeer = false)
 
         assertNull(tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = false))
@@ -230,66 +165,20 @@ internal class PeerSessionTrackerTest {
         val claimed = tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = true)
         assertTrue(claimed!!.accepted)
         assertTrue(claimed.connectionChanged)
-        assertTrue(claimed.shouldCreateBond)
 
         tracker.onLinkConnected("watch", PeerBondState.BONDED, acceptNewPeer = false)
         assertNull(tracker.claimIgnoredLink("watch", PeerBondState.BONDED, acceptNewPeer = true))
     }
 
     @Test
-    fun disconnectedOrFailedLinksCannotBeClaimed() {
-        val tracker = PeerSessionTracker()
+    fun disconnectedLinksCannotBeClaimed() {
         tracker.onLinkConnected("gone", PeerBondState.BONDED, acceptNewPeer = false)
-        tracker.onLinkDisconnected("gone", keepBondedPeerForReconnect = false)
+        tracker.onLinkDisconnected("gone")
         assertNull(tracker.claimIgnoredLink("gone", PeerBondState.BONDED, acceptNewPeer = true))
 
-        tracker.onLinkConnected("failed", PeerBondState.BONDED)
-        tracker.onBondStateChanged("failed", PeerBondState.NONE)
-        assertNull(tracker.claimIgnoredLink("failed", PeerBondState.NONE, acceptNewPeer = true))
-    }
-
-    @Test
-    fun refusedBondRequestCanBeRetriedOnReconnect() {
-        val tracker = PeerSessionTracker()
-        val peer = tracker.onLinkConnected("peer-a", PeerBondState.NONE).snapshot!!
-        assertTrue(tracker.markBondRequested("peer-a", peer.generation))
-
-        assertEquals(
-            PeerBondState.NONE,
-            tracker.onBondRequestNotStarted("peer-a", peer.generation, PeerBondState.NONE),
-        )
-        // An unbonded peer with nothing in progress does not hold the slot.
-        assertFalse(tracker.onLinkDisconnected("peer-a", true).retainedForReconnect)
-        assertTrue(tracker.onLinkConnected("peer-a", PeerBondState.NONE).shouldCreateBond)
-    }
-
-    @Test
-    fun refusedBondRequestFollowsBondingAlreadyInProgress() {
-        val tracker = PeerSessionTracker()
-        val peer = tracker.onLinkConnected("peer-a", PeerBondState.NONE).snapshot!!
-        tracker.markBondRequested("peer-a", peer.generation)
-
-        assertEquals(
-            PeerBondState.BONDING,
-            tracker.onBondRequestNotStarted("peer-a", peer.generation, PeerBondState.BONDING),
-        )
-        assertTrue(tracker.onLinkDisconnected("peer-a", true).retainedForReconnect)
-        assertTrue(tracker.onBondStateChanged("peer-a", PeerBondState.NONE).pairingFailed)
-    }
-
-    @Test
-    fun refusedBondRequestAdoptsACompletedBondAndIgnoresStaleSessions() {
-        val tracker = PeerSessionTracker()
-        val peer = tracker.onLinkConnected("peer-a", PeerBondState.NONE).snapshot!!
-        tracker.markBondRequested("peer-a", peer.generation)
-
-        assertNull(
-            tracker.onBondRequestNotStarted("peer-a", peer.generation + 1, PeerBondState.NONE),
-        )
-        assertEquals(
-            PeerBondState.BONDED,
-            tracker.onBondRequestNotStarted("peer-a", peer.generation, PeerBondState.BONDED),
-        )
-        assertFalse(tracker.snapshot()!!.bondRequested)
+        connect("peer-a")
+        tracker.clearIfNotReadyFor("state-notify")
+        tracker.onLinkDisconnected("peer-a")
+        assertNull(tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = true))
     }
 }

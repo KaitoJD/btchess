@@ -39,7 +39,7 @@ class BleHostTransport implements BleTransport {
 
   final BlePeripheralManager _peripheral;
 
-  // Claim a handshake buffered during pairing only once someone listens here;
+  // Claim a handshake buffered during setup only once someone listens here;
   // releasing it earlier would drop it on this broadcast stream.
   late final StreamController<BleMessage> _messagesController =
       StreamController<BleMessage>.broadcast(

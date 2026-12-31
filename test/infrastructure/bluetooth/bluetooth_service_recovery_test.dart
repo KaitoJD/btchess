@@ -151,13 +151,16 @@ void main() {
       Duration setup = const Duration(seconds: 8),
       Duration window = const Duration(milliseconds: 600),
       Duration firstLink = const Duration(seconds: 5),
+      Duration pairingWait = const Duration(seconds: 5),
+      Duration observation = const Duration(milliseconds: 10),
     }) => BluetoothService(
       isAndroid: true,
       timings: BleSetupTimings(
         setup: setup,
         firstLink: firstLink,
+        pairingWait: pairingWait,
         pairingReconnect: window,
-        pairingObservation: const Duration(milliseconds: 10),
+        pairingObservation: observation,
         retryDelay: const Duration(milliseconds: 20),
       ),
     );
@@ -205,27 +208,121 @@ void main() {
       };
     }
 
-    test('pairing rejected during initialize is not retried', () async {
+    // Starts a pairing that ends without a bond, like a refused dialog.
+    void refusePairing({bool dropLink = false}) {
+      link.bond.add(fbp.BluetoothBondState.bonding);
+      Timer(const Duration(milliseconds: 40), () {
+        link.bond.add(fbp.BluetoothBondState.none);
+        if (dropLink) link.setConnected(false);
+      });
+    }
+
+    test('sets up without any bond event, checking once per link', () async {
+      final elapsed = Stopwatch()..start();
+      final attempt = createService(
+        observation: const Duration(milliseconds: 500),
+      ).startConnectionAttempt(info);
+      final phases = <BleSetupPhase>[];
+      attempt.phaseStream.listen((event) => phases.add(event.phase));
+      await attempt.connection;
+
+      expect(phases, isNot(contains(BleSetupPhase.pairing)));
+      expect(link.connectCalls, 1);
+      expect(elapsed.elapsedMilliseconds, inInclusiveRange(490, 990));
+      await attempt.cancel();
+    });
+
+    test('continues on a live link after pairing ends without a bond', () async {
       link.onDiscover = () {
-        link.bond.add(fbp.BluetoothBondState.bonding);
-        Timer(
-          const Duration(milliseconds: 40),
-          () => link.bond.add(fbp.BluetoothBondState.none),
-        );
+        refusePairing();
         return link.chessServices();
       };
 
-      final (error, event) = await runToFailure(createService());
+      final attempt = createService().startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 1);
+      await attempt.cancel();
+    });
+
+    test('reconnects if the link went down with the pairing', () async {
+      link.onConnect = () async {
+        link.setConnected(true);
+        if (link.connectCalls == 1) refusePairing(dropLink: true);
+      };
+
+      final attempt = createService().startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 2);
+      await attempt.cancel();
+    });
+
+    test('reports the refusal if the host is gone afterwards', () async {
+      link.onConnect = () async {
+        if (link.connectCalls > 1) throw _fbpError('Timed out');
+        link.setConnected(true);
+        refusePairing(dropLink: true);
+      };
+
+      final (_, event) = await runToFailure(createService());
+
+      expect(
+        UserErrorFormatter.formatMessage(event.reason!),
+        'Bluetooth pairing was cancelled or rejected. Please retry.',
+      );
+    });
+
+    test('stops when pairing is refused a second time', () async {
+      link.onConnect = () async {
+        link.setConnected(true);
+        refusePairing(dropLink: true);
+      };
+
+      final (error, _) = await runToFailure(createService());
 
       expect(
         (error as BleConnectionException).message,
         contains('Pairing was cancelled'),
       );
+      expect(link.connectCalls, 2);
+    });
+
+    test('continues when a pairing never ends', () async {
+      link.onConnect = () async {
+        link.setConnected(true);
+        link.bond.add(fbp.BluetoothBondState.bonding);
+      };
+      final elapsed = Stopwatch()..start();
+
+      final attempt = createService(
+        pairingWait: const Duration(milliseconds: 500),
+      ).startConnectionAttempt(info);
+      await attempt.connection;
+
       expect(link.connectCalls, 1);
-      expect(
-        UserErrorFormatter.formatMessage(event.reason!),
-        'Bluetooth pairing was cancelled or rejected. Please retry.',
+      // Waited for once, not again before every later step.
+      expect(elapsed.elapsedMilliseconds, inInclusiveRange(490, 990));
+      expect(attempt.timeoutReason, 'Pairing timed out');
+      await attempt.cancel();
+    });
+
+    test('advises to forget a bond whose links keep dropping', () async {
+      link.onConnect = () async {
+        link.setConnected(true);
+        link.bond.add(fbp.BluetoothBondState.bonded);
+      };
+      link.onDiscover = () {
+        link.setConnected(false);
+        throw const BleDisconnectedException('link lost');
+      };
+
+      final (_, event) = await runToFailure(
+        createService(setup: const Duration(milliseconds: 1800)),
       );
+
+      expect(link.connectCalls, greaterThan(2));
+      expect(event.reason, contains('Forget this device'));
     });
 
     test('a missing chess service fails without a reconnect', () async {
@@ -390,7 +487,7 @@ void main() {
 
       final (_, event) = await runToFailure(createService());
 
-      expect(event.reason, 'setup timed out');
+      expect(event.reason, 'Connection setup timed out');
     });
 
     test('no forget advice when the overall deadline ends first', () async {
@@ -404,7 +501,7 @@ void main() {
       );
 
       expect(event.reason, isNot(contains('Forget')));
-      expect(event.reason, anyOf('setup deadline elapsed', 'setup timed out'));
+      expect(event.reason, 'Connection setup timed out');
     });
 
     group('join outcome', () {
@@ -457,19 +554,33 @@ void main() {
         gameController.dispose();
       });
 
-      test('rejected pairing ends as an error', () async {
+      test('pairing refused twice ends as an error', () async {
         link.onConnect = () async {
           link.setConnected(true);
-          link.bond.add(fbp.BluetoothBondState.bonding);
-          Timer(
-            const Duration(milliseconds: 40),
-            () => link.bond.add(fbp.BluetoothBondState.none),
-          );
+          refusePairing(dropLink: true);
         };
 
         await join();
         await settle();
 
+        expectFailed(
+          'Bluetooth pairing was cancelled or rejected. Please retry.',
+        );
+      });
+
+      test('an unanswered handshake after a refusal blames the refusal',
+          () async {
+        create(createService(setup: const Duration(milliseconds: 700)));
+        link.onConnect = () async {
+          link.setConnected(true);
+          refusePairing();
+        };
+        link.onHandshake = () {};
+
+        await join();
+        await settle();
+
+        expect(link.handshakes, 1);
         expectFailed(
           'Bluetooth pairing was cancelled or rejected. Please retry.',
         );
@@ -493,7 +604,9 @@ void main() {
         await settle();
 
         expect(link.handshakes, 1);
-        expectFailed('Bluetooth pairing timed out. Please retry.');
+        expectFailed(
+          'Connection setup timed out. Keep both devices nearby and retry.',
+        );
       });
 
       test('leaving during a handshake is not an error', () async {

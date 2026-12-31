@@ -6,10 +6,14 @@ abstract class TimingConstants {
   static const int pingIntervalMs = 15000;
   static const int disconnectTimeoutMs = 30000;
   static const int connectionTimeoutMs = 10000;
-  // One deadline covers the initial link, OS-managed pairing, any required
-  // reconnect, GATT setup, and the protocol handshake.
+  // One client-side deadline covers the initial link, any reconnect, GATT
+  // setup, and the protocol handshake.
   static const int connectionSetupTimeoutMs = 90000;
-  static const int pairingSetupTimeoutMs = connectionSetupTimeoutMs;
+  // How long a connected peer may hold the host's only slot before it has
+  // subscribed. No person has to confirm anything, but the client may first
+  // wait pairingWaitTimeoutMs for a pairing that the system started.
+  static const int hostSetupTimeoutMs = 45000;
+  static const int pairingWaitTimeoutMs = 30000;
   static const int pairingReconnectTimeoutMs = 30000;
   static const int pairingObservationDelayMs = 500;
   static const int staleHandleRescanCooldownMs = 6000;
