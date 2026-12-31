@@ -1,3 +1,9 @@
+// Input for the Pigeon code generator, never compiled into the app. The pigeon
+// package is only a dev dependency of this plugin, so it cannot be resolved when
+// the app is analyzed. Pigeon itself reports real mistakes in this file.
+// ignore_for_file: uri_does_not_exist, undefined_annotation
+// ignore_for_file: undefined_function, undefined_class
+
 import 'package:pigeon/pigeon.dart';
 
 // dart run pigeon --input pigeons/ble.dart
