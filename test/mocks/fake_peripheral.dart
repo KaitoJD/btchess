@@ -15,6 +15,12 @@ class FakePeripheral extends BlePeripheralInterface {
   /// Messages sent to the client.
   final List<BleMessage> notifications = [];
 
+  /// The name of the latest advertisement.
+  String? advertisedName;
+
+  /// Runs while the service is being added.
+  void Function() onAddService = () {};
+
   /// Can delay or fail the start of advertising.
   Future<void> Function() onStart = () async {};
   AdvertisementStatusUpdateCallback? _advertisingStatus;
@@ -25,8 +31,10 @@ class FakePeripheral extends BlePeripheralInterface {
   ConnectionStateChangeCallback? _connectionStateChange;
 
   @override
-  Future<void> addService(BleService service, {Duration? timeout}) async =>
-      calls.add('addService');
+  Future<void> addService(BleService service, {Duration? timeout}) async {
+    calls.add('addService');
+    onAddService();
+  }
 
   @override
   Future<bool> askBlePermission() async => true;
@@ -102,6 +110,7 @@ class FakePeripheral extends BlePeripheralInterface {
     ManufacturerData? manufacturerData,
     bool addManufacturerDataInScanResponse = false,
   }) async {
+    advertisedName = localName;
     await onStart();
     advertising = true;
     advertisingStarts++;
