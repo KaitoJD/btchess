@@ -157,6 +157,10 @@ abstract class UserErrorFormatter {
     if (lower.contains('device not found')) {
       return 'Device temporarily unavailable. Retrying...';
     }
+    // Carries only the failed step and system error codes.
+    if (lower.startsWith('could not finish connecting')) {
+      return normalized;
+    }
     if (lower.contains('setup timed out')) {
       return 'Connection setup timed out. Keep both devices nearby and retry.';
     }

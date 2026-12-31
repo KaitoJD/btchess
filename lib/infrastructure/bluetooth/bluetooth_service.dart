@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import '../../core/constants/ble_constants.dart';
 import '../../core/constants/timing_constants.dart';
+import '../../core/errors/app_exception.dart';
 import '../../core/errors/ble_exception.dart';
 import '../../core/utils/logger.dart';
 import 'ble_connection.dart';
@@ -117,6 +118,9 @@ class BleConnectionAttempt {
   bool _isBonded = false;
   int _linkCount = 0;
 
+  // Where and why the latest try failed after the link was up.
+  String? _failureDetail;
+
   /// Explains a setup or handshake timeout, blaming pairing only if it was
   /// actually seen to be unfinished or refused.
   String get timeoutReason {
@@ -131,6 +135,7 @@ class BleConnectionAttempt {
   }
 
   static const String pairingRejected = 'Pairing was cancelled or rejected';
+  static const String setupFailed = 'Could not finish connecting';
   static const String stalePairing =
       'Stale pairing information. Forget this device on both phones, then scan again.';
 
@@ -296,11 +301,18 @@ class BluetoothService {
   BluetoothService({
     BleSetupTimings timings = const BleSetupTimings(),
     @visibleForTesting bool? isAndroid,
+    @visibleForTesting bool? isIOS,
   }) : _timings = timings,
-       _isAndroid = isAndroid ?? Platform.isAndroid;
+       _isAndroid = isAndroid ?? Platform.isAndroid,
+       _isIOS = isIOS ?? Platform.isIOS;
 
   final BleSetupTimings _timings;
   final bool _isAndroid;
+  final bool _isIOS;
+
+  // iOS does not say whether an error is temporary. Try a few times, then show
+  // what went wrong instead of repeating a lasting problem until the deadline.
+  static const int _maxIosSetupTries = 3;
 
   // BLE peripheral manager for host advertising mode
   final BlePeripheralManager _peripheralManager = BlePeripheralManager();
@@ -595,6 +607,8 @@ class BluetoothService {
     var observedLinkGeneration = 0;
     DateTime? lastStaleHandleRescanAt;
     Completer<void>? pairingSettled;
+    var setupTries = 0;
+    DisconnectReason? linkLossReason;
 
     void updateLinkState({required bool connected}) {
       if (connected && !linkConnected) {
@@ -706,6 +720,9 @@ class BluetoothService {
 
         if (!hasEverConnected) return;
         updateLinkState(connected: false);
+        final reason = device.disconnectReason;
+        // Our own disconnects explain nothing.
+        if (reason?.code != _canceledByUsCode) linkLossReason = reason;
         if (pairingInProgress) {
           attempt.reportPhase(
             BleSetupPhase.awaitingReconnect,
@@ -806,6 +823,7 @@ class BluetoothService {
           return;
         } catch (error) {
           if (!attempt.isActive) rethrow;
+          if (_isApplePairingLost(error, null)) throw _stalePairingError;
           if (!_isRecoverableConnectFailure(error) ||
               retryDeadline().difference(DateTime.now()).inMilliseconds <= 0) {
             rethrow;
@@ -980,6 +998,8 @@ class BluetoothService {
 
       while (true) {
         BleConnection? connection;
+        setupTries++;
+        linkLossReason = null;
         try {
           connection = await initializeFreshGatt();
           ensureAttemptActive();
@@ -990,6 +1010,21 @@ class BluetoothService {
           if (_isPairingRejected(error) || _isReconnectWindowExpired(error)) {
             rethrow;
           }
+
+          attempt._failureDetail = _describeSetupFailure(
+            error,
+            phase: attempt.phase,
+            linkLossReason: linkLossReason,
+          );
+          Logger.error(
+            'BLE setup attempt=${attempt.id} try=$setupTries failed '
+            '(${attempt._failureDetail})',
+            tag: 'BluetoothService',
+          );
+          if (_isApplePairingLost(error, linkLossReason)) {
+            throw _stalePairingError;
+          }
+          if (_isIOS && setupTries >= _maxIosSetupTries) rethrow;
 
           final shouldRecover = _isRecoverableInitialSetupFailure(
             error,
@@ -1063,7 +1098,7 @@ class BluetoothService {
     // Core Bluetooth does not expose a bond state.  During initial setup, a
     // disconnect or GATT error can simply mean that system pairing UI is still
     // resolving access, so treat it as recoverable until the common deadline.
-    if (Platform.isIOS) return true;
+    if (_isIOS) return true;
 
     return false;
   }
@@ -1087,6 +1122,56 @@ class BluetoothService {
   static const _pairingRejectedError = BleConnectionException(
     'Pairing was cancelled or rejected. Confirm the code on both devices and retry.',
   );
+
+  static const _stalePairingError = BleConnectionException(
+    BleConnectionAttempt.stalePairing,
+  );
+
+  // Set by flutter_blue_plus on iOS when the app itself ended the link.
+  static const int _canceledByUsCode = 23789258;
+
+  static FlutterBluePlusException? _pluginError(Object error) {
+    if (error is FlutterBluePlusException) return error;
+    final original = error is AppException ? error.originalError : null;
+    return original == null ? null : _pluginError(original);
+  }
+
+  /// Whether iOS ended the link because the other phone no longer has, or does
+  /// not accept, the keys of an earlier pairing. Trying again cannot help.
+  static bool _isApplePairingLost(Object error, DisconnectReason? linkLoss) {
+    // CBError.peerRemovedPairingInformation and CBError.encryptionTimedOut.
+    // Other functions report CBATTError codes, which mean something else.
+    const codes = {14, 15};
+    final plugin = _pluginError(error);
+    return (plugin != null &&
+            plugin.platform == ErrorPlatform.apple &&
+            plugin.function == 'connect' &&
+            codes.contains(plugin.code)) ||
+        (linkLoss != null &&
+            linkLoss.platform == ErrorPlatform.apple &&
+            codes.contains(linkLoss.code));
+  }
+
+  /// Names the failed step and the system's error code, without device data, so
+  /// that a player can report them.
+  static String _describeSetupFailure(
+    Object error, {
+    required BleSetupPhase? phase,
+    required DisconnectReason? linkLossReason,
+  }) {
+    final plugin = _pluginError(error);
+    return [
+      phase?.name ?? 'connecting',
+      if (plugin != null)
+        '${plugin.function} ${plugin.platform.name} ${plugin.code}'
+      else if (error.toString().contains('service not found'))
+        'no game service'
+      else if (error.toString().contains('characteristics not found'))
+        'incomplete game service',
+      if (linkLossReason != null)
+        'link lost ${linkLossReason.platform.name} ${linkLossReason.code}',
+    ].join(', ');
+  }
 
   bool _isPairingRejected(Object error) =>
       identical(error, _pairingRejectedError);
@@ -1247,7 +1332,8 @@ class BluetoothService {
   }
 
   String _failureReason(BleConnectionAttempt attempt, Object error) {
-    if (_isReconnectWindowExpired(error)) {
+    if (_isReconnectWindowExpired(error) ||
+        identical(error, _stalePairingError)) {
       return BleConnectionAttempt.stalePairing;
     }
     if (_isPairingRejected(error)) return BleConnectionAttempt.pairingRejected;
@@ -1260,6 +1346,8 @@ class BluetoothService {
     if (error is BleTimeoutException || error is TimeoutException) {
       return attempt.timeoutReason;
     }
+    final detail = attempt._failureDetail;
+    if (detail != null) return '${BleConnectionAttempt.setupFailed} ($detail)';
     if (error is BleDisconnectedException) return 'GATT link disconnected';
     return 'setup failed (${error.runtimeType})';
   }

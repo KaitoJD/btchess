@@ -157,8 +157,10 @@ void main() {
       Duration firstLink = const Duration(seconds: 5),
       Duration pairingWait = const Duration(seconds: 5),
       Duration observation = const Duration(milliseconds: 10),
+      bool isIOS = false,
     }) => BluetoothService(
-      isAndroid: true,
+      isAndroid: !isIOS,
+      isIOS: isIOS,
       timings: BleSetupTimings(
         setup: setup,
         firstLink: firstLink,
@@ -339,6 +341,76 @@ void main() {
         'Chess service not found on device',
       );
       expect(link.connectCalls, 1);
+    });
+
+    test('iOS gives up on a lasting error and names it', () async {
+      link.onDiscover = () => [];
+
+      final (_, event) = await runToFailure(createService(isIOS: true));
+
+      expect(link.connectCalls, 3);
+      expect(
+        UserErrorFormatter.formatMessage(event.reason!),
+        'Could not finish connecting (discovering, no game service)',
+      );
+    });
+
+    test('iOS shows the error code of a failed operation', () async {
+      link.onDiscover = () => throw fbp.FlutterBluePlusException(
+        fbp.ErrorPlatform.apple,
+        'discoverServices',
+        14,
+        'some ATT error',
+      );
+
+      final (_, event) = await runToFailure(createService(isIOS: true));
+
+      expect(link.connectCalls, 3);
+      expect(event.reason, contains('discoverServices apple 14'));
+    });
+
+    test('iOS recovers from an error that goes away', () async {
+      link.onDiscover = () {
+        if (link.connectCalls > 1) return link.chessServices();
+        throw StateError('temporary');
+      };
+
+      final attempt = createService(isIOS: true).startConnectionAttempt(info);
+      await attempt.connection;
+
+      expect(link.connectCalls, 2);
+      await attempt.cancel();
+    });
+
+    test('iOS stops at once when the host lost the pairing', () async {
+      link.onDiscover = () {
+        link.lossReason = fbp.DisconnectReason(
+          fbp.ErrorPlatform.apple,
+          14,
+          'Peer removed pairing information',
+        );
+        link.setConnected(false);
+        throw const BleDisconnectedException('link lost');
+      };
+
+      final (_, event) = await runToFailure(createService(isIOS: true));
+
+      expect(link.connectCalls, 1);
+      expect(event.reason, contains('Forget this device'));
+    });
+
+    test('iOS stops at once when connecting reports a lost pairing', () async {
+      link.onConnect = () async => throw fbp.FlutterBluePlusException(
+        fbp.ErrorPlatform.apple,
+        'connect',
+        14,
+        'Peer removed pairing information',
+      );
+
+      final (_, event) = await runToFailure(createService(isIOS: true));
+
+      expect(link.connectCalls, 1);
+      expect(event.reason, contains('Forget this device'));
     });
 
     test('a link lost during initialize is recovered', () async {
@@ -853,6 +925,7 @@ class _FakeDevice {
     when(() => device.isConnected).thenAnswer((_) => _connected);
     when(() => device.connectionState).thenAnswer((_) => _link.stream);
     when(() => device.bondState).thenAnswer((_) => bond.stream);
+    when(() => device.disconnectReason).thenAnswer((_) => lossReason);
     when(() => device.requestMtu(any())).thenAnswer((_) async => 247);
     when(() => device.clearGattCache()).thenAnswer((_) async {});
     when(() => device.disconnect()).thenAnswer((_) => onDisconnect());
@@ -874,6 +947,7 @@ class _FakeDevice {
   final _link = StreamController<fbp.BluetoothConnectionState>.broadcast();
   bool _connected = false;
   int connectCalls = 0;
+  fbp.DisconnectReason? lossReason;
   late Future<void> Function() onConnect;
   late List<fbp.BluetoothService> Function() onDiscover;
   late Future<void> Function() onDisconnect;
