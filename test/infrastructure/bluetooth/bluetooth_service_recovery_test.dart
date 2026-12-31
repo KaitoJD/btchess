@@ -214,10 +214,25 @@ void main() {
       expect(lists.last, ['$_newId $_lobby-2']);
     });
 
+    // An iPhone can keep sending the name of its lobby after it stopped hosting.
+    test('a former host that still sends its name is not a lobby', () async {
+      platform.onScan = () =>
+          platform.advertise(_oldId, _lobby, withService: false);
+      await service.startScanning();
+      await pause(120);
+
+      expect(platform.scans.last.withServices, isEmpty);
+      expect(lists.expand((list) => list), isEmpty);
+    });
+
     test('a remembered name alone is not a lobby', () async {
       service = create(isIOS: true);
-      platform.onScan = () =>
-          platform.advertise(_oldId, _lobby, advertisedName: null);
+      platform.onScan = () => platform.advertise(
+        _oldId,
+        _lobby,
+        advertisedName: null,
+        withService: false,
+      );
       await service.startScanning();
       await pause(30);
 
@@ -231,7 +246,7 @@ void main() {
       await service.startScanning();
       final other = Timer.periodic(
         const Duration(milliseconds: 40),
-        (_) => platform.advertise(_oldId, _lobby, advertisedName: null),
+        (_) => platform.advertise(_oldId, _lobby, withService: false),
       );
       await pause(100);
       expect(lists.last, hasLength(1));
@@ -247,7 +262,6 @@ void main() {
           _oldId,
           'Phone',
           advertisedName: null,
-          serviceUuids: [fbp.Guid(BleConstants.serviceUuid)],
         );
       };
       await service.startScanning();
@@ -1078,7 +1092,7 @@ final class _FakePlatform extends FlutterBluePlusPlatform {
     String id,
     String name, {
     String? advertisedName = _sameName,
-    List<fbp.Guid> serviceUuids = const [],
+    bool withService = true,
   }) => _scan.add(
     BmScanResponse(
       success: true,
@@ -1094,7 +1108,9 @@ final class _FakePlatform extends FlutterBluePlusPlatform {
           appearance: null,
           manufacturerData: const {},
           serviceData: const {},
-          serviceUuids: serviceUuids,
+          serviceUuids: [
+            if (withService) fbp.Guid(BleConstants.serviceUuid),
+          ],
           rssi: -50,
         ),
       ],

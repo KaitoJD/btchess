@@ -528,16 +528,17 @@ class BluetoothService {
   }
 
   // The name of the lobby that sent this advertisement, or null if it is not
-  // from an open lobby. The system also remembers the name of a phone that has
-  // stopped hosting, so that name alone proves nothing.
+  // from an open lobby. Every open lobby advertises our service. A name alone
+  // proves nothing: the system remembers it, and an iPhone can go on sending it
+  // with its other advertisements after it has stopped hosting.
   String? _lobbyName(ScanResult result, String? knownName) {
     bool isLobbyName(String name) =>
         name.startsWith(BleConstants.deviceNamePrefix);
 
     final advertisement = result.advertisementData;
+    if (!advertisement.serviceUuids.contains(_chessService)) return null;
     final advertisedName = advertisement.advName.trim();
     if (isLobbyName(advertisedName)) return advertisedName;
-    if (!advertisement.serviceUuids.contains(_chessService)) return null;
     // The name can arrive in a separate packet.
     if (knownName != null) return knownName;
     final systemName = result.device.platformName.trim();
