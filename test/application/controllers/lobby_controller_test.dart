@@ -104,7 +104,7 @@ void main() {
 
     test('transitions to error when createLobby fails', () async {
       when(() => mockBluetoothController.createLobby(any()))
-          .thenThrow(Exception('advertising failed'));
+          .thenThrow(Exception('something unknown'));
 
       await controller.createLobby(
         gameName: 'test-game',

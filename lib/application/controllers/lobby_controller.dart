@@ -60,10 +60,12 @@ class LobbyController extends StateNotifier<LobbyState> {
 
       await _bluetoothController.createLobby(gameName);
 
-      state = state.copyWith(
-        status: LobbyStatus.waitingForOpponent,
-      );
+      // The user may have left, or hosting may have failed, in the meantime.
+      if (state.status == LobbyStatus.creating) {
+        state = state.copyWith(status: LobbyStatus.waitingForOpponent);
+      }
     } catch (e) {
+      if (!state.isActive) return;
       state = state.copyWith(
         status: LobbyStatus.error,
         lastError: UserErrorFormatter.formatError(
@@ -117,8 +119,11 @@ class LobbyController extends StateNotifier<LobbyState> {
 
     try {
       await _bluetoothController.sendGameStart();
+      if (state.status != LobbyStatus.starting) return;
       _transitionToGame();
     } catch (e) {
+      // Leaving or losing the link already moved the lobby on.
+      if (state.status != LobbyStatus.starting) return;
       state = state.copyWith(
         status: LobbyStatus.ready,
         lastError: UserErrorFormatter.formatError(
@@ -198,10 +203,14 @@ class LobbyController extends StateNotifier<LobbyState> {
     state = state.copyWith(hostPlayerName: name);
   }
 
-  /// Cancels the lobby and disconnects
-  Future<void> leaveLobby() async {
-    await _bluetoothController.disconnect();
+  /// The one way out of a BLE lobby or game, for host and client: tells the
+  /// opponent, ends the link and resets the lobby and Bluetooth states.
+  ///
+  /// The states are reset before this returns; only the Bluetooth teardown
+  /// takes longer, so navigation should not wait for it.
+  Future<void> leaveLobby() {
     state = LobbyState.initial();
+    return _bluetoothController.leave();
   }
 
   // Resets the lobby to idle state

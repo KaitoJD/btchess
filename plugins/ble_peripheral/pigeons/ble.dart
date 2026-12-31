@@ -83,6 +83,8 @@ abstract class BlePeripheralChannel {
 
   void stopAdvertising();
 
+  void disconnectPeer();
+
   bool askBlePermission();
 
   void addService(BleService service);

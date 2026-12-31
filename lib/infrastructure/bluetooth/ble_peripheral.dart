@@ -67,6 +67,10 @@ class BlePeripheralManager {
   final StreamController<PeerSetupEvent> _setupEventsController =
       StreamController<PeerSetupEvent>.broadcast();
 
+  // Reasons why nobody can find this host although it should be advertising.
+  final StreamController<String> _advertisingFailuresController =
+      StreamController<String>.broadcast();
+
   // Whether the GATT server has been initialized
   bool _isInitialized = false;
 
@@ -86,6 +90,8 @@ class BlePeripheralManager {
   Stream<String> get clientDisconnected =>
       _clientDisconnectedController.stream;
   Stream<PeerSetupEvent> get setupEvents => _setupEventsController.stream;
+  Stream<String> get advertisingFailures =>
+      _advertisingFailuresController.stream;
   BleSetupPhase? get setupPhase => _setupPhase;
   int get activeSetupAttemptId => _setupAttemptId;
 
@@ -112,6 +118,10 @@ class BlePeripheralManager {
       BlePeripheral.setBondStateChangeCallback(_handleBondStateChange);
       BlePeripheral.setCharacteristicSubscriptionChangeCallback(
         _handleCharacteristicSubscriptionChange,
+      );
+      BlePeripheral.setBleStateChangeCallback(_handleBleStateChange);
+      BlePeripheral.setAdvertisingStatusUpdateCallback(
+        _handleAdvertisingStatus,
       );
 
       _isInitialized = true;
@@ -162,8 +172,11 @@ class BlePeripheralManager {
     }
   }
 
-  Future<void> _addService() {
-    return BlePeripheral.addService(
+  Future<void> _addService() async {
+    // iOS keeps its services while Bluetooth is off, and an earlier try may
+    // have got as far as adding one. Never register the service twice.
+    await BlePeripheral.clearServices();
+    await BlePeripheral.addService(
       _buildChessService(),
     );
   }
@@ -232,13 +245,18 @@ class BlePeripheralManager {
 
     if (_isAdvertising) return;
 
+    // A new advertisement looks for a new opponent. Without this, a client
+    // whose disconnect was never reported would keep the only slot.
+    _resetSetupState(emitCancelled: false);
+    _resetSendDiagnostics();
+
+    final advertisingName = '${BleConstants.deviceNamePrefix}-$gameName';
+    _advertisingGameName = gameName;
+    // Native start is asynchronous: setup callbacks can arrive as soon as the
+    // advertiser becomes connectable, and so can a failure.
+    _isAdvertising = true;
+    _acceptingPeers = true;
     try {
-      final advertisingName =
-          '${BleConstants.deviceNamePrefix}-$gameName';
-      _advertisingGameName = gameName;
-      // Native start is asynchronous; accept setup callbacks that arrive as
-      // soon as the advertiser becomes connectable.
-      _acceptingPeers = true;
       await BlePeripheral.startAdvertising(
         services: [_serviceUuid],
         localName: advertisingName,
@@ -248,10 +266,8 @@ class BlePeripheralManager {
         'stateChar=$_stateNotifyCharUuid, controlChar=$_controlCharUuid)',
         tag: 'BlePeripheralManager',
       );
-      _isAdvertising = true;
-      _acceptingPeers = true;
     } catch (e) {
-      _acceptingPeers = false;
+      await stopAdvertising();
       throw BleConnectionException(
         'Failed to start advertising: $e',
         originalError: e,
@@ -259,25 +275,72 @@ class BlePeripheralManager {
     }
   }
 
+  /// Stops hosting: ends advertising and the session with the current peer.
   Future<void> stopAdvertising() async {
-    if (!_isAdvertising) {
-      _acceptingPeers = false;
-      _resetSetupState(emitCancelled: true);
-      _resetSendDiagnostics();
-      return;
-    }
+    final wasAdvertising = _isAdvertising;
+    final hadReadyPeer = _connectedClientId != null;
+    final hadPeer = hadReadyPeer || _pendingClientId != null;
+    // Refuse the peer at once, not only when the native calls have finished.
+    _isAdvertising = false;
+    _acceptingPeers = false;
+    _advertisingGameName = null;
+    _resetSetupState(emitCancelled: true);
+    _resetSendDiagnostics();
 
-    try {
-      await BlePeripheral.stopAdvertising();
-      _isAdvertising = false;
-      _acceptingPeers = false;
-      _resetSetupState(emitCancelled: true);
-      _resetSendDiagnostics();
-    } catch (_) {
-      _isAdvertising = false;
-      _acceptingPeers = false;
-      _resetSetupState(emitCancelled: true);
-      _resetSendDiagnostics();
+    if (wasAdvertising) {
+      try {
+        await BlePeripheral.stopAdvertising();
+      } catch (_) {
+        // Bluetooth may already be off.
+      }
+    }
+    if (hadPeer) {
+      if (hadReadyPeer) {
+        // The last notification, such as a goodbye, is only queued so far. Let
+        // it go out before the link is cancelled.
+        await Future<void>.delayed(
+          const Duration(milliseconds: TimingConstants.leaveFlushDelayMs),
+        );
+        // A new advertisement already released the old peer.
+        if (_isAdvertising) return;
+      }
+      try {
+        await BlePeripheral.disconnectPeer();
+      } catch (_) {
+        // Best effort; the peer gets no answers from now on in any case.
+      }
+    }
+  }
+
+  // The operating system drops every link and the Android GATT server when
+  // Bluetooth is switched off. The next lobby initializes everything again.
+  void _handleBleStateChange(bool isOn) {
+    if (isOn) return;
+
+    _isInitialized = false;
+    _isAdvertising = false;
+    _acceptingPeers = false;
+    _advertisingGameName = null;
+    final clientId = _connectedClientId;
+    if (clientId != null) _disconnectReadyClient(clientId);
+    _resetSetupState(emitCancelled: true);
+    _resetSendDiagnostics();
+  }
+
+  void _handleAdvertisingStatus(bool advertising, String? error) {
+    // A normal stop is reported without an error.
+    if (advertising || error == null || !_isAdvertising) return;
+    // A peer that got through does not need the advertisement any more.
+    if (_connectedClientId != null) return;
+    _reportAdvertisingFailure(error);
+  }
+
+  void _reportAdvertisingFailure(Object error) {
+    Logger.error('Advertising failed: $error', tag: 'BlePeripheralManager');
+    _isAdvertising = false;
+    _acceptingPeers = false;
+    if (!_advertisingFailuresController.isClosed) {
+      _advertisingFailuresController.add('Advertising failed');
     }
   }
 
@@ -331,8 +394,9 @@ class BlePeripheralManager {
       // iOS can deliver an initial write before its subscription callback,
       // while Android normally sends a raw connection callback first.  Begin
       // a provisional setup in either case, but never treat that write as a
-      // game-ready connection.
-      _ensurePendingPeer(deviceId);
+      // game-ready connection.  Only a HELLO comes from a new opponent: a
+      // former one whose link stayed up may still be sending pings.
+      if (message is HandshakeMessage) _ensurePendingPeer(deviceId);
 
       if (!_isActivePeer(deviceId)) {
         Logger.warn(
@@ -685,14 +749,13 @@ class BlePeripheralManager {
     try {
       if (_isAdvertising) {
         await BlePeripheral.stopAdvertising();
+        // The host may have left in the meantime.
+        if (_advertisingGameName != gameName || !_isInitialized) return;
         _isAdvertising = false;
       }
       await startAdvertising(gameName);
     } catch (error) {
-      Logger.warn(
-        'Failed to restart host advertising after setup failure: $error',
-        tag: 'BlePeripheralManager',
-      );
+      _reportAdvertisingFailure(error);
     }
   }
 
@@ -758,5 +821,6 @@ class BlePeripheralManager {
     await _clientConnectedController.close();
     await _clientDisconnectedController.close();
     await _setupEventsController.close();
+    await _advertisingFailuresController.close();
   }
 }

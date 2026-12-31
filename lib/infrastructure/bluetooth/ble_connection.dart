@@ -84,6 +84,9 @@ class BleConnection implements BleTransport {
         );
       }
 
+      // The attempt may have ended, or the link changed, during that delay.
+      await beforeDiscovery?.call();
+
       onPhase?.call(BleConnectionInitializationPhase.discovering);
 
       // Discover services

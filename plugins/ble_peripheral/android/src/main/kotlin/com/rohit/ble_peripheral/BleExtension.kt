@@ -60,9 +60,9 @@ fun BleCharacteristic.toGattCharacteristic(): BluetoothGattCharacteristic {
 
     addCCDescriptorIfRequired(this, char)
 
-    if (bluetoothGattCharacteristics[uuid] == null) {
-        bluetoothGattCharacteristics[uuid] = char
-    }
+    // Always keep the handle of the latest service. Notifications sent with one
+    // from a closed GATT server would never arrive.
+    bluetoothGattCharacteristics[uuid] = char
     return char
 }
 

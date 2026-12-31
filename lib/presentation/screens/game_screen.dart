@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../application/controllers/game_controller.dart';
@@ -218,6 +220,9 @@ class _GameScreenState extends ConsumerState<GameScreen> {
     return PopScope(
       canPop: !isInProgress,
       onPopInvokedWithResult: (didPop, result) async {
+        // Every pop ends the game. Moving on to game over replaces the route
+        // instead, so it does not get here.
+        if (didPop) _leaveBleSession(isBleGame);
         if (!didPop && isInProgress) {
           final shouldExit = await showExitGameDialog(
             context,
@@ -674,7 +679,13 @@ class _GameScreenState extends ConsumerState<GameScreen> {
     _exitToHome();
   }
 
+  void _leaveBleSession(bool isBleGame) {
+    if (!isBleGame) return;
+    unawaited(ref.read(lobbyControllerProvider.notifier).leaveLobby());
+  }
+
   void _exitToHome() {
+    _leaveBleSession(ref.read(gameControllerProvider)?.mode.isBle ?? false);
     AppRouter.navigateAndClear(context, AppRoutes.home);
   }
 }

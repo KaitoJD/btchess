@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:ble_peripheral/ble_peripheral.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_host_transport.dart';
@@ -10,12 +8,14 @@ import 'package:btchess/infrastructure/bluetooth/message_codec.dart';
 import 'package:btchess/infrastructure/bluetooth/message_models.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../mocks/fake_peripheral.dart';
+
 void main() {
-  late _FakePeripheral peripheral;
+  late FakePeripheral peripheral;
   late BlePeripheralManager manager;
 
   setUp(() async {
-    peripheral = _FakePeripheral();
+    peripheral = FakePeripheral();
     BlePeripheral.setInstance(peripheral);
     manager = BlePeripheralManager();
     await manager.initialize();
@@ -467,130 +467,115 @@ void main() {
       await connectedSub.cancel();
     },
   );
+
+  group('teardown', () {
+    late List<String> connected;
+    late List<String> disconnected;
+    late List<String> failures;
+
+    setUp(() {
+      connected = [];
+      disconnected = [];
+      failures = [];
+      manager.clientConnected.listen(connected.add);
+      manager.clientDisconnected.listen(disconnected.add);
+      manager.advertisingFailures.listen(failures.add);
+      peripheral.calls.clear();
+    });
+
+    test('becoming ready stops the advertiser but keeps the peer', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      subscribe('peer-1');
+      await _settle();
+
+      expect(peripheral.calls, ['stopAdvertising']);
+      expect(manager.connectedClientId, 'peer-1');
+    });
+
+    test('stopping releases a ready peer, once', () async {
+      subscribe('peer-1');
+      await _settle();
+      peripheral.calls.clear();
+
+      await manager.stopAdvertising();
+      await manager.stopAdvertising();
+
+      expect(peripheral.calls, ['disconnectPeer']);
+      expect(manager.hasConnectedClient, isFalse);
+    });
+
+    test('a released peer that keeps pinging does not take the slot', () async {
+      subscribe('peer-1');
+      await _settle();
+      await manager.stopAdvertising();
+      await manager.startAdvertising('next');
+
+      peripheral.emitWrite(
+        'peer-1',
+        BleConstants.controlCharacteristicUuid,
+        const MessageCodec().encode(
+          const PingMessage(messageId: 5, timestamp: 1),
+        ),
+      );
+      subscribe('peer-2');
+      await _settle();
+
+      expect(connected, ['peer-1', 'peer-2']);
+    });
+
+    test('a client that vanished unnoticed does not block a new lobby', () async {
+      subscribe('peer-1');
+      await _settle();
+
+      await manager.startAdvertising('next');
+      subscribe('peer-2');
+      await _settle();
+
+      expect(connected, ['peer-1', 'peer-2']);
+      expect(manager.connectedClientId, 'peer-2');
+    });
+
+    test('Bluetooth off ends the session, and hosting works again', () async {
+      subscribe('peer-1');
+      await _settle();
+
+      peripheral.emitBluetooth(false);
+      await _settle();
+      expect(disconnected, ['peer-1']);
+      expect(manager.hasConnectedClient, isFalse);
+      peripheral.calls.clear();
+
+      peripheral.emitBluetooth(true);
+      await manager.initialize();
+      await manager.startAdvertising('next');
+      expect(peripheral.calls, ['clearServices', 'addService']);
+      expect(peripheral.advertising, isTrue);
+
+      subscribe('peer-1');
+      await _settle();
+      expect(connected, ['peer-1', 'peer-1']);
+    });
+
+    test('a failed start is reported, and can be retried', () async {
+      peripheral.emitAdvertisingFailure('Too many advertisers');
+      await _settle();
+      expect(failures, hasLength(1));
+
+      final starts = peripheral.advertisingStarts;
+      await manager.startAdvertising('next');
+      expect(peripheral.advertisingStarts, starts + 1);
+    });
+
+    test('a normal stop is not a failure', () async {
+      await manager.stopAdvertising();
+      await _settle();
+
+      expect(peripheral.calls, ['stopAdvertising']);
+      expect(failures, isEmpty);
+    });
+  });
 }
 
 Future<void> _flushEvents() => Future<void>.delayed(Duration.zero);
 
 Future<void> _settle() => Future<void>.delayed(const Duration(milliseconds: 50));
-
-class _FakePeripheral extends BlePeripheralInterface {
-  bool advertising = false;
-  int advertisingStarts = 0;
-  WriteRequestCallback? _writeRequest;
-  BondStateCallback? _bondStateChange;
-  CharacteristicSubscriptionChangeCallback? _subscriptionChange;
-  ConnectionStateChangeCallback? _connectionStateChange;
-
-  @override
-  Future<void> addService(BleService service, {Duration? timeout}) async {}
-
-  @override
-  Future<bool> askBlePermission() async => true;
-
-  @override
-  Future<void> clearServices() async {}
-
-  @override
-  Future<List<String>> getServices() async => const <String>[];
-
-  @override
-  Future<void> initialize() async {}
-
-  @override
-  Future<bool?> isAdvertising() async => advertising;
-
-  @override
-  Future<bool> isSupported() async => true;
-
-  @override
-  Future<void> removeService(String serviceId) async {}
-
-  @override
-  void setAdvertisingStatusUpdateCallback(
-    AdvertisementStatusUpdateCallback callback,
-  ) {}
-
-  @override
-  void setBleStateChangeCallback(BleStateCallback callback) {}
-
-  @override
-  void setBondStateChangeCallback(BondStateCallback callback) {
-    _bondStateChange = callback;
-  }
-
-  @override
-  void setCharacteristicSubscriptionChangeCallback(
-    CharacteristicSubscriptionChangeCallback callback,
-  ) {
-    _subscriptionChange = callback;
-  }
-
-  @override
-  void setConnectionStateChangeCallback(
-    ConnectionStateChangeCallback callback,
-  ) {
-    _connectionStateChange = callback;
-  }
-
-  @override
-  void setMtuChangeCallback(MtuChangeCallback callback) {}
-
-  @override
-  void setReadRequestCallback(ReadRequestCallback _) {}
-
-  @override
-  void setServiceAddedCallback(ServiceAddedCallback callback) {}
-
-  @override
-  void setWriteRequestCallback(WriteRequestCallback callback) {
-    _writeRequest = callback;
-  }
-
-  @override
-  Future<void> startAdvertising({
-    required List<String> services,
-    String? localName,
-    int? timeout,
-    ManufacturerData? manufacturerData,
-    bool addManufacturerDataInScanResponse = false,
-  }) async {
-    advertising = true;
-    advertisingStarts++;
-  }
-
-  @override
-  Future<void> stopAdvertising() async {
-    advertising = false;
-  }
-
-  @override
-  Future<void> updateCharacteristic({
-    required String characteristicId,
-    required Uint8List value,
-    String? deviceId,
-  }) async {}
-
-  void emitConnection(String deviceId, {required bool isConnected}) {
-    _connectionStateChange?.call(deviceId, isConnected);
-  }
-
-  void emitBond(String deviceId, BondState state) {
-    _bondStateChange?.call(deviceId, state);
-  }
-
-  void emitSubscription(
-    String deviceId,
-    String characteristicId, {
-    required bool isSubscribed,
-  }) {
-    _subscriptionChange?.call(deviceId, characteristicId, isSubscribed, null);
-  }
-
-  WriteRequestResult? emitWrite(
-    String deviceId,
-    String characteristicId,
-    Uint8List value,
-  ) {
-    return _writeRequest?.call(deviceId, characteristicId, 0, value);
-  }
-}

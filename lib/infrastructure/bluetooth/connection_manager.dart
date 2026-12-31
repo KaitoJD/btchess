@@ -6,6 +6,7 @@ import '../../core/constants/timing_constants.dart';
 import '../../core/errors/ble_exception.dart';
 import '../../core/utils/logger.dart';
 import '../../core/utils/user_error_formatter.dart';
+import '../../domain/enums/game_end_reason.dart';
 import 'ble_transport.dart';
 import 'chunk_handler.dart';
 import 'message_models.dart';
@@ -21,6 +22,11 @@ enum ConnectionState {
 }
 
 class ConnectionManager {
+  ConnectionManager({DateTime Function() now = DateTime.now}) : _now = now;
+
+  // Replaceable, so tests need not wait for the ping timeout.
+  final DateTime Function() _now;
+
   // The active transport (client or host)
   BleTransport? _connection;
 
@@ -122,6 +128,7 @@ class ConnectionManager {
   }) async {
     final generation = ++_setupGeneration;
     final effectiveHandshakeTimeout = _resolveHandshakeTimeout(handshakeTimeout);
+    _stopPingTimer();
 
     // Cancel any existing subscription to prevent duplicate listeners on reconnect.
     final existingSubscription = _messageSubscription;
@@ -373,7 +380,7 @@ class ConnectionManager {
   }
 
   void _handlePong(PongMessage pong) {
-    _lastPongTime = DateTime.now();
+    _lastPongTime = _now();
   }
 
   void _handlePing(PingMessage ping) {
@@ -404,6 +411,7 @@ class ConnectionManager {
     _completePendingAcksWith(
       const BleDisconnectedException('Connection error while waiting for ACK'),
     );
+    _stopPingTimer();
     _lastError = UserErrorFormatter.formatMessage('Connection lost');
     _updateState(ConnectionState.error);
   }
@@ -605,8 +613,38 @@ class ConnectionManager {
     await _connection!.sendStateNotification(gameEnd);
   }
 
+  /// Tells the opponent that this player leaves, if they can still be reached.
+  ///
+  /// Best effort and bounded to well under a second. The link may stay up after
+  /// [disconnect], because a host often cannot drop one that the client opened,
+  /// so this is the only quick way for the opponent to find out.
+  Future<void> sendLeave(int winner) async {
+    final connection = _connection;
+    if (!isConnected || connection == null) return;
+
+    final message = GameEndMessage(
+      messageId: _getNextMessageId(),
+      reason: GameEndReason.disconnect.code,
+      winner: winner,
+    );
+    try {
+      final sent = connection.isHost
+          ? connection.sendStateNotification(message)
+          : connection.sendControl(message);
+      await sent.timeout(
+        const Duration(milliseconds: TimingConstants.leaveSendTimeoutMs),
+      );
+    } catch (error) {
+      Logger.debug(
+        'Could not announce leaving (${error.runtimeType})',
+        tag: 'ConnectionManager',
+      );
+    }
+  }
+
   void _startPingTimer() {
-    _lastPongTime = DateTime.now();
+    _stopPingTimer();
+    _lastPongTime = _now();
     _pingTimer = Timer.periodic(
       const Duration(milliseconds: TimingConstants.pingIntervalMs),
       (_) => _sendPing(),
@@ -622,9 +660,9 @@ class ConnectionManager {
     if (!isConnected) return;
 
     if (_lastPongTime != null) {
-      final elapsed = DateTime.now().difference(_lastPongTime!);
+      final elapsed = _now().difference(_lastPongTime!);
       if (elapsed.inMilliseconds > TimingConstants.disconnectTimeoutMs) {
-        _handleDisconnect();
+        _dropSilentTransport();
         return;
       }
     }
@@ -639,6 +677,23 @@ class ConnectionManager {
     } catch (e) {
       // Ignore ping errors
     }
+  }
+
+  // The opponent stopped answering although the link may still be up. Close our
+  // side as well, or it would block the next connection.
+  void _dropSilentTransport() {
+    ++_setupGeneration; // Its late callbacks no longer matter.
+    final connection = _connection;
+    _handleDisconnect();
+    unawaited(_messageSubscription?.cancel());
+    unawaited(
+      connection?.disconnect().catchError((Object error) {
+        Logger.warn(
+          'Closing a silent transport failed (${error.runtimeType})',
+          tag: 'ConnectionManager',
+        );
+      }),
+    );
   }
 
   // Returns the next message ID (public accessor for controllers that build messages externally).

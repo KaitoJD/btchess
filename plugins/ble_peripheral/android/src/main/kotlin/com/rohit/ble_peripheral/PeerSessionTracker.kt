@@ -61,7 +61,7 @@ internal class PeerSessionTracker {
     private var session: PeerSession? = null
 
     // Live links without a session: they arrived while no peer was wanted or
-    // the slot was taken, or their setup was abandoned. Android reports every
+    // the slot was taken, or their session was released. Android reports every
     // LE link to a GATT server, including the phone's own accessories, and
     // cancelConnection() may leave a link opened by the remote side up.
     private val ignoredLinks = HashSet<String>()
@@ -104,8 +104,8 @@ internal class PeerSessionTracker {
     }
 
     /**
-     * Opens a session for a link that was ignored earlier and has now used our
-     * GATT service. Android does not repeat the connected callback for a link
+     * Opens a session for a link that was ignored earlier and now subscribes to
+     * our GATT service. Android does not repeat the connected callback for a link
      * that was already up, so this is the only sign that it is an opponent.
      * Returns null if the link was not ignored or no peer can be accepted.
      */
@@ -189,7 +189,7 @@ internal class PeerSessionTracker {
      * Advertising is stopped only after the host considers a peer ready. If it
      * is stopped before that point (cancel/timeout), discard the unfinished
      * peer so delayed Android callbacks are ignored. Its link may stay up, so a
-     * later GATT write can still claim a slot in a new advertisement.
+     * later subscription can still claim a slot in a new advertisement.
      */
     @Synchronized
     fun clearIfNotReadyFor(requiredSubscriptionId: String): PeerSnapshot? {
@@ -200,10 +200,25 @@ internal class PeerSessionTracker {
         return snapshot
     }
 
+    /**
+     * Releases the current peer. Cancelling a link that the remote side opened
+     * may not drop it, so the link stays claimable: the same phone can then join
+     * a new lobby over it.
+     */
     @Synchronized
     fun clear(): PeerSnapshot? {
+        val snapshot = session?.snapshot() ?: return null
+        session = null
+        ignoredLinks.add(snapshot.address)
+        return snapshot
+    }
+
+    /** Forgets everything because no link can be left, e.g. Bluetooth is off. */
+    @Synchronized
+    fun reset(): PeerSnapshot? {
         val snapshot = session?.snapshot()
         session = null
+        ignoredLinks.clear()
         return snapshot
     }
 

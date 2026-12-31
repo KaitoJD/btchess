@@ -58,7 +58,7 @@ Lobby start is host-initiated: host sends `GAME_START` to the client, client ACK
 | `0x03` | SYNC_REQUEST | Client to Host | 3 |
 | `0x04` | SYNC_RESPONSE | Host to Client | 5 + payload |
 | `0x05` | CHUNK | Host to Client | 5 + payload |
-| `0x06` | GAME_END | Host to Client | 5 |
+| `0x06` | GAME_END | Host to Client, or either way when leaving | 5 |
 | `0x07` | DRAW_OFFER | Bi-directional | 3 |
 | `0x08` | DRAW_RESPONSE | Bi-directional | 4 |
 | `0x09` | RESIGN | Client to Host | 3 |
@@ -162,6 +162,8 @@ Chunking rules:
 ### 4.6. GAME_END (0x06) - 5 bytes
 
 Host notifies that the game has ended.
+
+Either side also sends it with reason `DISCONNECT` just before it leaves a lobby or game. The receiver closes its side of the link. `winner` is the opponent of the leaving player in a running game, the actual winner after a finished game, and `DRAW` in a lobby. It never changes the result of a finished game.
 
 | Byte | Field | Value |
 |---|---|---|

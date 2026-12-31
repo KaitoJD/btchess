@@ -103,6 +103,11 @@ private class BlePeripheralDarwin: NSObject, BlePeripheralChannel, CBPeripheralM
         bleCallback.onAdvertisingStatusUpdate(advertising: false, error: nil, completion: { _ in })
     }
 
+    func disconnectPeer() throws {
+        // CoreBluetooth has no API to disconnect a central. The Dart side stops
+        // answering it instead.
+    }
+
     func updateCentralList(central: CBCentral) {
         let containsDevice = cbCentrals.contains { $0.identifier == central.identifier }
         if !containsDevice { cbCentrals.append(central) }
@@ -135,6 +140,10 @@ private class BlePeripheralDarwin: NSObject, BlePeripheralChannel, CBPeripheralM
 
     nonisolated func peripheralManagerDidUpdateState(_ peripheral: CBPeripheralManager) {
         print("BluetoothState: \(peripheral.state)")
+        if peripheral.state != .poweredOn {
+            // Every link is gone, and no unsubscribe callback is guaranteed.
+            cbCentrals.removeAll()
+        }
         bleCallback.onBleStateChange(state: peripheral.state == .poweredOn, completion: { _ in })
     }
 

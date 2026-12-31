@@ -298,6 +298,7 @@ interface BlePeripheralChannel {
   fun isAdvertising(): Boolean?
   fun isSupported(): Boolean
   fun stopAdvertising()
+  fun disconnectPeer()
   fun askBlePermission(): Boolean
   fun addService(service: BleService)
   fun removeService(serviceId: String)
@@ -367,6 +368,22 @@ interface BlePeripheralChannel {
           channel.setMessageHandler { _, reply ->
             val wrapped: List<Any?> = try {
               api.stopAdvertising()
+              listOf(null)
+            } catch (exception: Throwable) {
+              wrapError(exception)
+            }
+            reply.reply(wrapped)
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.ble_peripheral.BlePeripheralChannel.disconnectPeer$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            val wrapped: List<Any?> = try {
+              api.disconnectPeer()
               listOf(null)
             } catch (exception: Throwable) {
               wrapError(exception)

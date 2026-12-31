@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../application/providers/bluetooth_provider.dart';
@@ -73,10 +75,13 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
 
     return PopScope(
       canPop: !lobbyState.isActive,
-      onPopInvokedWithResult: (didPop, result) async {
-        if (!didPop && lobbyState.isActive) {
-          await _leaveLobby();
-          if (context.mounted) Navigator.of(context).pop();
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) {
+          // Every pop leaves the lobby, whatever state it is in. Entering the
+          // game replaces the route instead, so it does not get here.
+          _leaveLobby();
+        } else {
+          Navigator.of(context).pop();
         }
       },
       child: Scaffold(
@@ -85,7 +90,7 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
           centerTitle: true,
           leading: IconButton(
             icon: const Icon(Icons.arrow_back),
-            onPressed: () => _handleBack(lobbyState),
+            onPressed: _handleBack,
           ),
         ),
         body: _isHost
@@ -220,8 +225,8 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
             ConnectionStatusWidget(
               status: bleState.connectionStatus,
               errorMessage: bleState.lastError,
-              onRetry: _createLobby,
-              onCancel: () => _handleBack(lobbyState),
+              onRetry: _retryLobby,
+              onCancel: _handleBack,
             )
           else if (lobbyState.status == LobbyStatus.ready)
             _buildReadyView(context, lobbyState)
@@ -269,7 +274,7 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
           SizedBox(
             width: double.infinity,
             child: OutlinedButton.icon(
-              onPressed: () => _handleBack(lobbyState),
+              onPressed: _handleBack,
               icon: const Icon(Icons.close),
               label: const Text('Cancel'),
             ),
@@ -293,7 +298,7 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
       return _buildClientCenteredStatusShell(
         child: ConnectionStatusWidget(
           status: bleState.connectionStatus,
-          onCancel: () => _handleBack(lobbyState),
+          onCancel: _handleBack,
         ),
       );
     }
@@ -313,7 +318,7 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
           status: BleConnectionStatus.error,
           errorMessage: bleState.lastError ?? lobbyState.lastError,
           onRetry: _startScan,
-          onCancel: () => _handleBack(lobbyState),
+          onCancel: _handleBack,
         ),
       );
     }
@@ -541,7 +546,8 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
   Future<void> _startScan() async {
     // A failed client setup leaves the lobby controller in its error state.
     // Clear that state before retrying so the scan view can render again.
-    ref.read(lobbyControllerProvider.notifier).reset();
+    // Ending the old link matters too, or it could block the next join.
+    _leaveLobby();
     final btController = ref.read(bluetoothControllerProvider.notifier);
     await btController.startScanning();
   }
@@ -569,16 +575,17 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
     lobbyController.startGame();
   }
 
-  Future<void> _leaveLobby() async {
-    final lobbyController = ref.read(lobbyControllerProvider.notifier);
-    await lobbyController.leaveLobby();
+  // Only the Bluetooth teardown is slow, and new sessions wait for it.
+  void _leaveLobby() {
+    unawaited(ref.read(lobbyControllerProvider.notifier).leaveLobby());
   }
 
-  Future<void> _handleBack(LobbyState lobbyState) async {
-    if (lobbyState.isActive) {
-      await _leaveLobby();
-    }
-    if (mounted) Navigator.of(context).pop();
+  // Popping leaves the lobby, see the PopScope above.
+  void _handleBack() => Navigator.of(context).pop();
+
+  Future<void> _retryLobby() {
+    _leaveLobby();
+    return _createLobby();
   }
 
   void _onLobbyStateChanged(LobbyState? prev, LobbyState next) {
@@ -613,14 +620,12 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
     if (result == true) {
       // Reconnect: for client, restart scanning; for host, re-create lobby
       if (_isHost) {
-        _createLobby();
+        _retryLobby();
       } else {
         _startScan();
       }
     } else {
-      // Exit
-      await _leaveLobby();
-      if (mounted) Navigator.of(context).pop();
+      _handleBack();
     }
   }
 }

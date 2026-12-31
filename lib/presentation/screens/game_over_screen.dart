@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../application/providers/bluetooth_provider.dart';
@@ -87,7 +89,7 @@ class _GameOverScreenState extends ConsumerState<GameOverScreen> {
       canPop: false,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) {
-          _handleHome(context, ref);
+          _handleHome(context, ref, args.mode);
         }
       },
       child: Scaffold(
@@ -308,7 +310,7 @@ class _GameOverScreenState extends ConsumerState<GameOverScreen> {
           ),
         if (!rematchDeclined) const SizedBox(height: 10),
         (rematchDeclined ? FilledButton.icon : OutlinedButton.icon)(
-          onPressed: () => _handleNewGame(context, ref),
+          onPressed: () => _handleNewGame(context, ref, args.mode),
           icon: const Icon(Icons.add),
           label: const Text('New Game'),
           style: rematchDeclined
@@ -333,7 +335,7 @@ class _GameOverScreenState extends ConsumerState<GameOverScreen> {
             ),
           ),
         TextButton.icon(
-          onPressed: () => _handleHome(context, ref),
+          onPressed: () => _handleHome(context, ref, args.mode),
           icon: const Icon(Icons.home_outlined),
           label: const Text('Home'),
           style: TextButton.styleFrom(
@@ -355,9 +357,17 @@ class _GameOverScreenState extends ConsumerState<GameOverScreen> {
     AppRouter.navigateAndReplace(context, AppRoutes.game);
   }
 
-  void _handleNewGame(BuildContext context, WidgetRef ref) {
+  // Leaving must come first: it still needs the game to tell the opponent.
+  void _endSession(WidgetRef ref, GameMode mode) {
+    if (mode.isBle) {
+      unawaited(ref.read(lobbyControllerProvider.notifier).leaveLobby());
+    }
     ref.read(bluetoothControllerProvider.notifier).clearRematchUiState();
     ref.read(gameControllerProvider.notifier).endSession();
+  }
+
+  void _handleNewGame(BuildContext context, WidgetRef ref, GameMode mode) {
+    _endSession(ref, mode);
     AppRouter.navigateAndReplace(context, AppRoutes.modeSelection);
   }
 
@@ -365,9 +375,8 @@ class _GameOverScreenState extends ConsumerState<GameOverScreen> {
     AppRouter.navigateTo(context, AppRoutes.pgnViewer, arguments: PgnViewerScreenArgs(pgn: pgn));
   }
 
-  void _handleHome(BuildContext context, WidgetRef ref) {
-    ref.read(bluetoothControllerProvider.notifier).clearRematchUiState();
-    ref.read(gameControllerProvider.notifier).endSession();
+  void _handleHome(BuildContext context, WidgetRef ref, GameMode mode) {
+    _endSession(ref, mode);
     AppRouter.navigateAndClear(context, AppRoutes.home);
   }
 }

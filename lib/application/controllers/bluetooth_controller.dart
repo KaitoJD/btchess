@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart'
+    show BluetoothAdapterState;
 import 'package:flutter_riverpod/legacy.dart' show StateNotifier;
 import '../../core/constants/error_codes.dart';
 import '../../core/errors/ble_exception.dart';
@@ -10,6 +12,7 @@ import '../../domain/enums/game_status.dart';
 import '../../domain/enums/promotion_piece.dart';
 import '../../domain/enums/winner.dart';
 import '../../domain/models/game_result.dart';
+import '../../domain/models/game_state.dart';
 import '../../domain/models/move.dart';
 import '../../domain/models/piece.dart';
 import '../../domain/models/square.dart';
@@ -63,6 +66,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   StreamSubscription<List<BleDeviceInfo>>? _deviceScanSubscription;
   StreamSubscription<String>? _clientConnectedSubscription;
   StreamSubscription<PeerSetupEvent>? _hostSetupSubscription;
+  StreamSubscription<String>? _advertisingFailureSubscription;
+  StreamSubscription<BluetoothAdapterState>? _adapterStateSubscription;
   StreamSubscription<PeerSetupEvent>? _connectionPhaseSubscription;
   BleConnectionAttempt? _activeConnectionAttempt;
   int? _activeConnectionAttemptId;
@@ -82,6 +87,20 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   // connection must not start before it is done.
   Future<void>? _joinCleanup;
 
+  // Identifies the latest lobby, like [_joinGeneration] does for joins.
+  int _lobbyGeneration = 0;
+
+  // The latest lobby start, including its cleanup if it was abandoned. A new
+  // lobby waits for it, because both use the same advertiser.
+  Future<void>? _lobbyStart;
+
+  // The teardown in progress, if any. Anything new must wait for it.
+  Future<void>? _closing;
+
+  // Whether a game was started over the current link. The game controller may
+  // still hold an older game while a new lobby is open.
+  bool _gameStarted = false;
+
   void _init() {
     // Listen to infrastructure connection state changes
     _connectionStateSubscription = _connectionManager.stateStream.listen(
@@ -100,6 +119,44 @@ class BluetoothController extends StateNotifier<BluetoothState> {
 
     // Check initial Bluetooth adapter state
     _checkBluetoothAdapter();
+    _adapterStateSubscription = _bluetoothService.adapterState.listen(
+      _onAdapterStateChanged,
+      onError: (Object _) {},
+    );
+  }
+
+  void _onAdapterStateChanged(BluetoothAdapterState adapterState) {
+    if (!mounted) return;
+
+    if (adapterState == BluetoothAdapterState.on) {
+      state = state.copyWith(isBluetoothOn: true);
+      return;
+    }
+    if (adapterState != BluetoothAdapterState.turningOff &&
+        adapterState != BluetoothAdapterState.off) {
+      return;
+    }
+
+    final message = UserErrorFormatter.formatMessage('Bluetooth is turned off');
+    // "Off" follows "turning off"; report it only once.
+    final isActive =
+        state.lastError != message &&
+        (state.isHost ||
+            state.connectionStatus != BleConnectionStatus.disconnected);
+    if (!isActive) {
+      state = state.copyWith(isBluetoothOn: false);
+      return;
+    }
+
+    unawaited(
+      _endSession(
+        BluetoothState.initial().copyWith(
+          connectionStatus: BleConnectionStatus.error,
+          lastError: message,
+          rematchDeclined: _gameStarted,
+        ),
+      ),
+    );
   }
 
   Future<void> _checkBluetoothAdapter() async {
@@ -125,7 +182,9 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   Future<void> startScanning() async {
     if (state.isScanning) return;
 
+    final generation = _joinGeneration;
     try {
+      await _closing;
       final hasPermission = await checkPermissions();
       if (!hasPermission) {
         final granted = await requestPermissions();
@@ -146,6 +205,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
         );
         return;
       }
+      // The user left, or picked a device, in the meantime.
+      if (generation != _joinGeneration) return;
 
       state = state.copyWith(
         connectionStatus: BleConnectionStatus.scanning,
@@ -200,8 +261,19 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   // Creates a BLE lobby by starting to advertise as a host
   //
   // Note: Actual advertising requires the peripheral implementation from Sprint 3.1
-  Future<void> createLobby(String gameName) async {
+  Future<void> createLobby(String gameName) {
+    final start = _createLobby(gameName, _lobbyStart);
+    _lobbyStart = start.catchError((Object _) {});
+    return start;
+  }
+
+  Future<void> _createLobby(String gameName, Future<void>? previousStart) async {
+    final generation = ++_lobbyGeneration;
+    bool superseded() => !mounted || generation != _lobbyGeneration;
     try {
+      await previousStart;
+      await _closing;
+      if (superseded()) return;
       final hasPermission = await checkPermissions();
       if (!hasPermission) {
         final granted = await requestPermissions();
@@ -211,8 +283,21 @@ class BluetoothController extends StateNotifier<BluetoothState> {
         }
       }
 
+      if (!await _bluetoothService.isBluetoothOn) {
+        if (superseded()) return;
+        state = state.copyWith(
+          connectionStatus: BleConnectionStatus.error,
+          lastError: UserErrorFormatter.formatMessage(
+            'Bluetooth is turned off',
+          ),
+        );
+        return;
+      }
+
       await _joinCleanup;
+      if (superseded()) return;
       _joinOwnsStatus = false;
+      _gameStarted = false;
       state = state.copyWith(
         isHost: true,
         connectionStatus: BleConnectionStatus.connecting,
@@ -230,7 +315,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
           .clientConnected
           .listen((deviceId) {
             if (hostSetupSession != _hostSetupSessionGeneration) return;
-            unawaited(_onHostClientConnected(deviceId));
+            unawaited(_onHostClientConnected());
           });
       _hostSetupSubscription?.cancel();
       _hostSetupSubscription = _bluetoothService
@@ -240,8 +325,29 @@ class BluetoothController extends StateNotifier<BluetoothState> {
             if (hostSetupSession != _hostSetupSessionGeneration) return;
             _onHostSetupEvent(event);
           });
+      _advertisingFailureSubscription?.cancel();
+      _advertisingFailureSubscription = _bluetoothService
+          .peripheralManager
+          .advertisingFailures
+          .listen((reason) {
+            if (hostSetupSession != _hostSetupSessionGeneration) return;
+            unawaited(
+              _endSession(
+                BluetoothState.initial().copyWith(
+                  connectionStatus: BleConnectionStatus.error,
+                  isBluetoothOn: state.isBluetoothOn,
+                  lastError: UserErrorFormatter.formatMessage(reason),
+                ),
+              ),
+            );
+          });
 
       await _bluetoothService.startAdvertising(gameName);
+      if (superseded()) {
+        // The user left before advertising had started.
+        await _bluetoothService.stopAdvertising();
+        return;
+      }
 
       // Advertising is active and waiting for peer connection callbacks. If a
       // very fast Android callback already moved us into pairing, do not erase
@@ -252,14 +358,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
         );
       }
     } catch (e) {
-      _hostSetupSessionGeneration++;
-      await _clientConnectedSubscription?.cancel();
-      _clientConnectedSubscription = null;
-      await _hostSetupSubscription?.cancel();
-      _hostSetupSubscription = null;
-      try {
-        await _bluetoothService.stopAdvertising();
-      } catch (_) {}
+      await stopAdvertising();
+      if (superseded()) return;
 
       state = state.copyWith(
         connectionStatus: BleConnectionStatus.error,
@@ -280,6 +380,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       _clientConnectedSubscription = null;
       _hostSetupSubscription?.cancel();
       _hostSetupSubscription = null;
+      _advertisingFailureSubscription?.cancel();
+      _advertisingFailureSubscription = null;
       await _bluetoothService.stopAdvertising();
     } catch (_) {
       // Ignore stop errors
@@ -324,18 +426,21 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     final generation = ++_joinGeneration;
     bool superseded() => generation != _joinGeneration;
     _joinOwnsStatus = true;
+    _gameStarted = false;
+    // Shown before the first wait: any other update while the state is still
+    // disconnected would look like a lost connection to the lobby.
+    state = state.copyWith(
+      connectionStatus: BleConnectionStatus.connecting,
+      connectedDevice: device,
+      isHost: false,
+      clearError: true,
+    );
+    await _closing;
     await _cancelActiveConnectionAttempt();
     if (superseded()) return;
 
     BleConnectionAttempt? attempt;
     try {
-      state = state.copyWith(
-        connectionStatus: BleConnectionStatus.connecting,
-        connectedDevice: device,
-        isHost: false,
-        clearError: true,
-      );
-
       await _joinCleanup;
       if (superseded()) return;
       await stopScanning();
@@ -534,9 +639,10 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   }
 
   // Called when a client connects to this host's peripheral
-  Future<void> _onHostClientConnected(String deviceId) async {
+  Future<void> _onHostClientConnected() async {
     if (!mounted) return;
 
+    final hostSetupSession = _hostSetupSessionGeneration;
     state = state.copyWith(
       connectionStatus: BleConnectionStatus.handshaking,
       clearError: true,
@@ -546,11 +652,19 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       final transport = BleHostTransport(_bluetoothService.peripheralManager);
       await _connectionManager.setupConnection(transport);
     } catch (e) {
-      state = state.copyWith(
-        connectionStatus: BleConnectionStatus.error,
-        lastError: UserErrorFormatter.formatError(
-          e,
-          context: 'Client connection failed',
+      // The host left or a new session replaced this one.
+      if (!mounted || hostSetupSession != _hostSetupSessionGeneration) return;
+
+      // Release the client as well, or it would keep the only slot.
+      await _endSession(
+        BluetoothState.initial().copyWith(
+          connectionStatus: BleConnectionStatus.error,
+          isBluetoothOn: state.isBluetoothOn,
+          isHost: true,
+          lastError: UserErrorFormatter.formatError(
+            e,
+            context: 'Client connection failed',
+          ),
         ),
       );
     }
@@ -577,23 +691,111 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     }
   }
 
-  // Fully disconnects from the remote device and resets BLE state
-  Future<void> disconnect({bool preserveRematchDeclined = false}) async {
-    final keepRematchDeclined =
-        preserveRematchDeclined && state.rematchDeclined;
+  // Leaves the current lobby or game for good: tells the opponent, ends the
+  // link and resets the BLE state.
+  //
+  // The state is reset at once, so callers need not wait for slow Bluetooth
+  // calls before they navigate. Calling it again is harmless.
+  Future<void> leave() {
+    return _endSession(
+      BluetoothState.initial().copyWith(isBluetoothOn: state.isBluetoothOn),
+      announceWinner: _winnerIfLeaving(),
+    );
+  }
 
+  // Fully disconnects from the remote device and resets BLE state
+  Future<void> disconnect({bool preserveRematchDeclined = false}) {
+    return _endSession(
+      BluetoothState.initial().copyWith(
+        isBluetoothOn: state.isBluetoothOn,
+        rematchDeclined: preserveRematchDeclined && state.rematchDeclined,
+      ),
+    );
+  }
+
+  // Shows [endState] and tears down whatever is active: a scan, a join, a lobby
+  // or a link. Late events from it no longer change the state.
+  Future<void> _endSession(BluetoothState endState, {Winner? announceWinner}) {
     _joinGeneration++;
-    try {
-      await _cancelActiveConnectionAttempt();
-      await stopAdvertising();
-      await _connectionManager.disconnect();
-    } catch (_) {
-      // Ignore disconnect errors
-    } finally {
-      state = BluetoothState.initial().copyWith(
-        rematchDeclined: keepRematchDeclined,
-      );
+    _lobbyGeneration++;
+    _hostSetupSessionGeneration++;
+    _joinOwnsStatus = false;
+    _gameStarted = false;
+    final wasScanning = state.isScanning;
+
+    final closing = _closing ??= _close(
+      announceWinner: announceWinner,
+      stopScan: wasScanning,
+    ).whenComplete(() => _closing = null);
+    state = endState;
+    return closing;
+  }
+
+  Future<void> _close({
+    required Winner? announceWinner,
+    required bool stopScan,
+  }) async {
+    Future<void> attempt(Future<void> Function() step) async {
+      try {
+        await step();
+      } catch (error) {
+        // The other steps must still run.
+        Logger.warn(
+          'Bluetooth teardown step failed (${error.runtimeType})',
+          tag: 'BluetoothController',
+        );
+      }
     }
+
+    if (announceWinner != null) {
+      await attempt(() => _connectionManager.sendLeave(announceWinner.code));
+    }
+    if (stopScan) await attempt(_bluetoothService.stopScanning);
+    await attempt(_cancelActiveConnectionAttempt);
+    await stopAdvertising();
+    await attempt(_connectionManager.disconnect);
+    // Let queued stream events arrive while they are still ignored. The
+    // manager's own "disconnected" would otherwise replace the end state.
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  // The game played over the current link, if one was started.
+  GameState? get _linkGame => _gameStarted ? _gameController.state : null;
+
+  // Whoever leaves a running game loses it. A finished game keeps its result,
+  // and there is no winner without a game.
+  Winner _winnerIfLeaving() {
+    final game = _linkGame;
+    if (game == null) return Winner.draw;
+    if (game.isEnded) return game.result?.winner ?? Winner.draw;
+    return _remotePlayerColor() == PieceColor.white
+        ? Winner.white
+        : Winner.black;
+  }
+
+  void _onOpponentLeft(Winner winner) {
+    final hadGame = _gameStarted;
+    final game = _linkGame;
+    if (game != null && !game.isEnded) {
+      _applyGameEnd(game, GameEndReason.disconnect, winner);
+    }
+
+    // Our side has to drop the link too: a host often cannot do it. In a lobby
+    // this is an error to recover from. A game shows its result instead, and
+    // can have no rematch.
+    unawaited(
+      _endSession(
+        BluetoothState.initial().copyWith(
+          connectionStatus: hadGame
+              ? BleConnectionStatus.disconnected
+              : BleConnectionStatus.error,
+          isBluetoothOn: state.isBluetoothOn,
+          isHost: state.isHost,
+          lastError: UserErrorFormatter.formatMessage('Opponent left'),
+          rematchDeclined: hadGame,
+        ),
+      ),
+    );
   }
 
   // Sends a move over BLE
@@ -693,6 +895,11 @@ class BluetoothController extends StateNotifier<BluetoothState> {
           );
         }
       } catch (e) {
+        // The end of the link already has its own message.
+        if (!state.isConnected) {
+          state = state.copyWith(clearPendingMove: true);
+          return;
+        }
         state = state.copyWith(
           clearPendingMove: true,
           lastError: UserErrorFormatter.formatError(e, context: 'Move failed'),
@@ -792,6 +999,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     if (!ack.isSuccess) {
       throw Exception('Game start rejected by client');
     }
+    _gameStarted = true;
   }
 
   // Sends a rematch request to the opponent.
@@ -819,30 +1027,29 @@ class BluetoothController extends StateNotifier<BluetoothState> {
 
   // Responds to an incoming rematch request.
   Future<void> sendRematchResponse({required bool accepted}) async {
-    if (accepted) {
-      if (state.isConnected) {
-        try {
-          await _connectionManager.sendRematchResponse(accepted: true);
-        } catch (e) {
-          state = state.copyWith(
-            lastError: UserErrorFormatter.formatError(
-              e,
-              context: 'Rematch response failed',
-            ),
-          );
-        }
-      }
-
-      _startRematch();
-      return;
-    }
-
+    // The opponent may have left while the player was deciding.
     if (!state.isConnected) {
       state = state.copyWith(
         incomingRematchRequest: false,
         rematchRequestedByLocal: false,
         rematchDeclined: true,
       );
+      return;
+    }
+
+    if (accepted) {
+      try {
+        await _connectionManager.sendRematchResponse(accepted: true);
+      } catch (e) {
+        state = state.copyWith(
+          lastError: UserErrorFormatter.formatError(
+            e,
+            context: 'Rematch response failed',
+          ),
+        );
+      }
+
+      _startRematch();
       return;
     }
 
@@ -881,7 +1088,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   }
 
   void _onConnectionStateChanged(cm.ConnectionState connState) {
-    if (!mounted || _joinOwnsStatus) return;
+    if (!mounted || _joinOwnsStatus || _closing != null) return;
 
     final previousStatus = state.connectionStatus;
     final newStatus = connState.toBleStatus();
@@ -910,7 +1117,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
   }
 
   void _onMessageReceived(BleMessage message) {
-    if (!mounted) return;
+    if (!mounted || _closing != null) return;
 
     switch (message) {
       case final MoveMessage move:
@@ -952,6 +1159,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       // ACK failure is non-fatal; host will retry GAME_START if needed
     }
 
+    _gameStarted = true;
     state = state.copyWith(gameStartReceived: true);
   }
 
@@ -1136,16 +1344,28 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     }
   }
 
+  // The host announces every game end. Either side announces that it leaves.
   void _handleIncomingGameEnd(GameEndMessage gameEnd) {
-    // Client receives game end from host
     final reason = GameEndReason.fromCode(gameEnd.reason);
     final winnerCode = Winner.fromCode(gameEnd.winner);
 
     if (reason == null || winnerCode == null) return;
+    if (reason == GameEndReason.disconnect) {
+      _onOpponentLeft(winnerCode);
+      return;
+    }
 
     final gameState = _gameController.state;
     if (gameState == null) return;
 
+    _applyGameEnd(gameState, reason, winnerCode);
+  }
+
+  void _applyGameEnd(
+    GameState gameState,
+    GameEndReason reason,
+    Winner winnerCode,
+  ) {
     late final GameResult result;
     switch (reason) {
       case GameEndReason.checkmate:
@@ -1312,6 +1532,8 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     _deviceScanSubscription?.cancel();
     _clientConnectedSubscription?.cancel();
     _hostSetupSubscription?.cancel();
+    _advertisingFailureSubscription?.cancel();
+    _adapterStateSubscription?.cancel();
     _connectionPhaseSubscription?.cancel();
     _connectionPhaseSubscription = null;
     unawaited(_cancelActiveConnectionAttempt());
