@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:ble_peripheral/ble_peripheral.dart';
@@ -71,6 +72,9 @@ class BlePeripheralManager {
   final StreamController<String> _advertisingFailuresController =
       StreamController<String>.broadcast();
 
+  // Whether Bluetooth went off since the last initialization began
+  bool _isBluetoothOff = false;
+
   // Whether the GATT server has been initialized
   bool _isInitialized = false;
 
@@ -105,9 +109,15 @@ class BlePeripheralManager {
   Future<void> initialize() async {
     if (_isInitialized) return;
 
+    _isBluetoothOff = false;
     try {
+      // Registered first: Bluetooth can go off while this is still running.
+      BlePeripheral.setBleStateChangeCallback(_handleBleStateChange);
       await BlePeripheral.initialize();
       await _setupGattServer();
+      if (_isBluetoothOff) {
+        throw const BleNotAvailableException('Bluetooth is turned off');
+      }
 
       // Register every raw setup callback before advertising.  Readiness comes
       // from the subscription; bond state is only shown to the user.
@@ -119,7 +129,6 @@ class BlePeripheralManager {
       BlePeripheral.setCharacteristicSubscriptionChangeCallback(
         _handleCharacteristicSubscriptionChange,
       );
-      BlePeripheral.setBleStateChangeCallback(_handleBleStateChange);
       BlePeripheral.setAdvertisingStatusUpdateCallback(
         _handleAdvertisingStatus,
       );
@@ -250,7 +259,7 @@ class BlePeripheralManager {
     _resetSetupState(emitCancelled: false);
     _resetSendDiagnostics();
 
-    final advertisingName = '${BleConstants.deviceNamePrefix}-$gameName';
+    final advertisingName = _advertisedName(gameName);
     _advertisingGameName = gameName;
     // Native start is asynchronous: setup callbacks can arrive as soon as the
     // advertiser becomes connectable, and so can a failure.
@@ -273,6 +282,20 @@ class BlePeripheralManager {
         originalError: e,
       );
     }
+  }
+
+  // A longer name makes Android refuse to advertise at all, and iOS may shorten
+  // it. Clients take whatever they see as the exact name of the lobby.
+  static String _advertisedName(String gameName) {
+    final name = StringBuffer('${BleConstants.deviceNamePrefix}-');
+    var bytes = name.length;
+    for (final rune in gameName.runes) {
+      final character = String.fromCharCode(rune);
+      bytes += utf8.encode(character).length;
+      if (bytes > BleConstants.maxAdvertisedNameBytes) break;
+      name.write(character);
+    }
+    return name.toString().trimRight();
   }
 
   /// Stops hosting: ends advertising and the session with the current peer.
@@ -315,6 +338,7 @@ class BlePeripheralManager {
   // The operating system drops every link and the Android GATT server when
   // Bluetooth is switched off. The next lobby initializes everything again.
   void _handleBleStateChange(bool isOn) {
+    _isBluetoothOff = !isOn;
     if (isOn) return;
 
     _isInitialized = false;

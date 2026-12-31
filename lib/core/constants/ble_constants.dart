@@ -25,6 +25,10 @@ abstract class BleConstants {
   static const int scanFallbackDelaySeconds = 3;
   static const String deviceNamePrefix = 'BTChess';
 
+  // A legacy advertisement holds 31 bytes: 3 for the flags, 4 for the service
+  // (its UUID has a 16-bit form) and 2 for the header of the name.
+  static const int maxAdvertisedNameBytes = 22;
+
   // Role Codes
 
   static const int roleHost = 0x01;

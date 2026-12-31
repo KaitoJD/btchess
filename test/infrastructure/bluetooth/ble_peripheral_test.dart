@@ -1,5 +1,9 @@
+import 'dart:convert';
+
 import 'package:ble_peripheral/ble_peripheral.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
+import 'package:btchess/core/errors/ble_exception.dart';
+import 'package:btchess/core/utils/user_error_formatter.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_host_transport.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_peripheral.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_setup.dart';
@@ -468,6 +472,31 @@ void main() {
     },
   );
 
+  group('advertised name', () {
+    for (final (gameName, advertised) in [
+      ('BTChess_Game', 'BTChess-BTChess_Game'),
+      ('12345678901234', 'BTChess-12345678901234'),
+      ('123456789012345', 'BTChess-12345678901234'),
+      // These letters take 2 or 3 bytes each.
+      ('Ván cờ của Nam', 'BTChess-Ván cờ củ'),
+      ('Game của tôi x', 'BTChess-Game của tô'),
+      // The limit falls inside the "ỳ".
+      ('Cờ của Quỳnh', 'BTChess-Cờ của Qu'),
+      // No space is left at the end; clients would not see it either.
+      ('1234567890123 x', 'BTChess-1234567890123'),
+      ('123456789012♟♟', 'BTChess-123456789012'),
+      ('123456789012😀', 'BTChess-123456789012'),
+    ]) {
+      test('of "$gameName" fits into the advertisement', () async {
+        await manager.stopAdvertising();
+        await manager.startAdvertising(gameName);
+
+        expect(peripheral.advertisedName, advertised);
+        expect(utf8.encode(advertised).length, lessThanOrEqualTo(22));
+      });
+    }
+  });
+
   group('teardown', () {
     late List<String> connected;
     late List<String> disconnected;
@@ -554,6 +583,27 @@ void main() {
       subscribe('peer-1');
       await _settle();
       expect(connected, ['peer-1', 'peer-1']);
+    });
+
+    test('Bluetooth off during initialization does not count as ready', () async {
+      peripheral.emitBluetooth(false);
+      peripheral.onAddService = () => peripheral.emitBluetooth(false);
+      await expectLater(
+        manager.initialize(),
+        throwsA(
+          isA<BleConnectionException>().having(
+            UserErrorFormatter.formatError,
+            'text',
+            'Bluetooth is turned off',
+          ),
+        ),
+      );
+
+      peripheral.onAddService = () {};
+      peripheral.emitBluetooth(true);
+      peripheral.calls.clear();
+      await manager.initialize();
+      expect(peripheral.calls, ['clearServices', 'addService']);
     });
 
     test('a failed start is reported, and can be retried', () async {

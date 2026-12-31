@@ -22,10 +22,14 @@ import android.content.Context
 import android.content.Context.RECEIVER_EXPORTED
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import android.os.Process
+import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.ActivityCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -38,6 +42,14 @@ private const val TAG = "BlePeripheralPlugin"
 // setup attempt.
 private const val BTCHESS_STATE_NOTIFY_CHARACTERISTIC_UUID =
     "0000c0de-0002-1000-8000-00805f9b34fb"
+
+// Renaming usually takes well under a second.
+private const val NAME_CHANGE_TIMEOUT_MS = 2000L
+private const val NAME_CHANGE_POLL_MS = 50L
+
+// Longer than an internal restart of the advertisement, so that it does not
+// make the name flap.
+private const val NAME_RESTORE_DELAY_MS = 1000L
 
 /**
  * Android BLE peripheral implementation.
@@ -74,12 +86,20 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
     private var advertisingGeneration = 0L
     private var activeAdvertiseCallback: AdvertiseCallback? = null
     private var receiverRegistered = false
+    private var adapterNames: AdapterNameKeeper? = null
+    private val restoreNameLater = Runnable { restoreAdapterName() }
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
         BlePeripheralChannel.setUp(flutterPluginBinding.binaryMessenger, this)
         bleCallback = BleCallback(flutterPluginBinding.binaryMessenger)
-        applicationContext = flutterPluginBinding.applicationContext
+        val context = flutterPluginBinding.applicationContext
+        applicationContext = context
+        handler = Handler(context.mainLooper)
+        bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        adapterNames = AdapterNameKeeper(PreferencesNameStore(context)) { phoneNames(context) }
         registerBroadcastReceiver()
+        // The app may have been killed while it was hosting.
+        restoreAdapterName()
     }
 
     override fun initialize() {
@@ -160,15 +180,12 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         }
         advertisingRequested = true
         advertisingStartPending = true
+        handler?.removeCallbacks(restoreNameLater)
         val generation = ++advertisingGeneration
-        val callback = createAdvertiseCallback(generation)
-        activeAdvertiseCallback = callback
 
-        runOnMain {
-            if (generation != advertisingGeneration || !advertisingRequested) {
-                return@runOnMain
-            }
-            localName?.let { bluetoothManager?.adapter?.name = it }
+        renameAdapterThen(localName, generation) {
+            val callback = createAdvertiseCallback(generation)
+            activeAdvertiseCallback = callback
             val advertiseSettings = AdvertiseSettings.Builder()
                 .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                 .setConnectable(true)
@@ -201,6 +218,120 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         }
     }
 
+    /**
+     * Runs [start] once the adapter is called [name]. The advertisement copies
+     * the name when it starts, and other phones find the lobby by it.
+     */
+    private fun renameAdapterThen(name: String?, generation: Long, start: () -> Unit) {
+        val names = adapterNames
+        if (name == null || names == null) {
+            startOrFail(start)
+            return
+        }
+        if (names.prepare(readAdapterName(), name) && !writeAdapterName(name)) {
+            names.forgetRequest()
+            failAdvertising("Could not set the Bluetooth name")
+            return
+        }
+        awaitAdapterName(
+            names,
+            generation,
+            SystemClock.uptimeMillis() + NAME_CHANGE_TIMEOUT_MS,
+            start,
+        )
+    }
+
+    private fun awaitAdapterName(
+        names: AdapterNameKeeper,
+        generation: Long,
+        deadline: Long,
+        start: () -> Unit,
+    ) {
+        // Stopped, or replaced by a newer start, during the wait.
+        if (generation != advertisingGeneration || !advertisingRequested) return
+
+        val current = readAdapterName()
+        names.poll(current)
+        when {
+            names.isSettled -> startOrFail(start)
+            SystemClock.uptimeMillis() < deadline -> handler?.postDelayed(
+                { awaitAdapterName(names, generation, deadline, start) },
+                NAME_CHANGE_POLL_MS,
+            )
+            // Good enough if it still looks like a lobby. Under any other name
+            // nobody would find it, so an error is more helpful.
+            names.isUsable(current) -> startOrFail(start)
+            else -> failAdvertising("The Bluetooth name did not change in time")
+        }
+    }
+
+    // After a wait there is no caller left to receive an exception.
+    private fun startOrFail(start: () -> Unit) {
+        try {
+            start()
+        } catch (exception: RuntimeException) {
+            Log.e(TAG, "Unable to start advertising", exception)
+            failAdvertising("Failed to start advertising: ${exception.javaClass.simpleName}")
+        }
+    }
+
+    private fun failAdvertising(error: String) {
+        advertisingStartPending = false
+        isAdvertising = false
+        advertisingRequested = false
+        activeAdvertiseCallback = null
+        restoreAdapterNameSoon()
+        emitAdvertisingStatus(advertising = false, error = error)
+    }
+
+    private fun restoreAdapterNameSoon() {
+        handler?.removeCallbacks(restoreNameLater)
+        handler?.postDelayed(restoreNameLater, NAME_RESTORE_DELAY_MS)
+    }
+
+    /** Gives the phone its own name back. Never prompts and never throws. */
+    private fun restoreAdapterName() {
+        val names = adapterNames ?: return
+        if (advertisingRequested || !isAdapterReady()) return
+        val original = names.restore(readAdapterName()) ?: return
+        // Tried again when the app or Bluetooth starts, or after hosting.
+        if (!writeAdapterName(original)) names.forgetRequest()
+    }
+
+    private fun isAdapterReady(): Boolean = try {
+        bluetoothManager?.adapter?.isEnabled == true
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun readAdapterName(): String? {
+        if (!mayUseAdapterName()) return null
+        return try {
+            bluetoothManager?.adapter?.name
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun writeAdapterName(name: String): Boolean {
+        if (!mayUseAdapterName()) return false
+        return try {
+            bluetoothManager?.adapter?.setName(name) == true
+        } catch (exception: RuntimeException) {
+            Log.w(TAG, "Unable to change the Bluetooth name", exception)
+            false
+        }
+    }
+
+    private fun mayUseAdapterName(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        return applicationContext?.checkPermission(
+            Manifest.permission.BLUETOOTH_CONNECT,
+            Process.myPid(),
+            Process.myUid(),
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
     override fun stopAdvertising() {
         advertisingRequested = false
         advertisingStartPending = false
@@ -223,6 +354,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
             } catch (exception: IllegalStateException) {
                 Log.w(TAG, "Unable to stop advertising because Bluetooth is unavailable")
             }
+            restoreAdapterNameSoon()
             emitAdvertisingStatus(advertising = false, error = null)
         }
     }
@@ -249,6 +381,9 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         activeAdvertiseCallback = null
         bluetoothLeAdvertiser = null
         isAdvertising = false
+        // The name can only be restored once Bluetooth is back.
+        handler?.removeCallbacks(restoreNameLater)
+        adapterNames?.forgetRequest()
         val peer = peerSessions.reset()
         synchronized(bluetoothDevicesMap) { bluetoothDevicesMap.clear() }
         try {
@@ -507,10 +642,6 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     if (generation != advertisingGeneration) {
                         return@runOnMain
                     }
-                    advertisingStartPending = false
-                    isAdvertising = false
-                    advertisingRequested = false
-                    activeAdvertiseCallback = null
                     val errorMessage = when (errorCode) {
                         ADVERTISE_FAILED_ALREADY_STARTED -> "Already started"
                         ADVERTISE_FAILED_DATA_TOO_LARGE -> "Data too large"
@@ -519,7 +650,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                         ADVERTISE_FAILED_TOO_MANY_ADVERTISERS -> "Too many advertisers"
                         else -> "Failed to start advertising: $errorCode"
                     }
-                    emitAdvertisingStatus(advertising = false, error = errorMessage)
+                    failAdvertising(errorMessage)
                 }
             }
 
@@ -851,6 +982,9 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         } catch (_: IllegalStateException) {
             // Bluetooth may already be off during process teardown.
         }
+        handler?.removeCallbacksAndMessages(null)
+        restoreAdapterName()
+        adapterNames = null
         gattServer?.close()
         gattServer = null
         synchronized(bluetoothDevicesMap) { bluetoothDevicesMap.clear() }
@@ -867,6 +1001,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         if (receiverRegistered) return
         val intentFilter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED).apply {
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            addAction(BluetoothAdapter.ACTION_LOCAL_NAME_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             context.registerReceiver(broadcastReceiver, intentFilter, RECEIVER_EXPORTED)
@@ -896,8 +1031,16 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     if (!intent.hasExtra(BluetoothAdapter.EXTRA_STATE)) return
                     when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
                         BluetoothAdapter.STATE_OFF -> handleBluetoothOff()
-                        BluetoothAdapter.STATE_ON -> emitBleState(enabled = true)
+                        BluetoothAdapter.STATE_ON -> {
+                            restoreAdapterName()
+                            emitBleState(enabled = true)
+                        }
                     }
+                }
+
+                BluetoothAdapter.ACTION_LOCAL_NAME_CHANGED -> {
+                    intent.getStringExtra(BluetoothAdapter.EXTRA_LOCAL_NAME)
+                        ?.let { adapterNames?.onNameChanged(it) }
                 }
 
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
@@ -959,6 +1102,41 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         val compact = deviceId.replace(":", "")
         return if (compact.length <= 4) "…$compact" else "…${compact.takeLast(4)}"
     }
+}
+
+private class PreferencesNameStore(context: Context) : NameStore {
+    private val preferences =
+        context.getSharedPreferences("ble_peripheral_adapter_name", Context.MODE_PRIVATE)
+
+    override var record: NameRecord?
+        get() {
+            val original = preferences.getString("original", null) ?: return null
+            return NameRecord(original, preferences.getString("applied", null) ?: return null)
+        }
+        set(value) {
+            if (value == record) return
+            val editor = preferences.edit().clear()
+            if (value == null) {
+                // Losing this write is harmless: the name is checked again.
+                editor.apply()
+                return
+            }
+            // Must be on disk before the rename, or a crash loses the original.
+            // Two short strings, written once per new name.
+            editor.putString("original", value.original)
+                .putString("applied", value.applied)
+                .commit()
+        }
+}
+
+/** What phones call themselves over Bluetooth unless the user changed it. */
+private fun phoneNames(context: Context): List<String?> {
+    val deviceName = try {
+        Settings.Global.getString(context.contentResolver, "device_name")
+    } catch (_: RuntimeException) {
+        null
+    }
+    return listOf(deviceName, Build.MODEL)
 }
 
 private fun Int.toPeerBondState(): PeerBondState {
