@@ -58,7 +58,7 @@ abstract class UserErrorFormatter {
       return 'Grant Bluetooth permissions and try again.';
     }
     if (lower.contains('device not found')) {
-      return 'Complete the system pairing prompt, keep both devices nearby, then retry.';
+      return 'Keep both devices nearby with the game open, then retry.';
     }
     if (_isStalePairing(lower)) {
       return 'Forget this device on both phones, then scan and pair again.';
@@ -148,7 +148,10 @@ abstract class UserErrorFormatter {
       return 'Could not reach the other device. Keep both devices nearby and retry.';
     }
     if (lower.contains('device not found')) {
-      return 'Device temporarily unavailable while pairing. Retrying...';
+      return 'Device temporarily unavailable. Retrying...';
+    }
+    if (lower.contains('setup timed out')) {
+      return 'Connection setup timed out. Keep both devices nearby and retry.';
     }
     if (_isStalePairing(lower)) {
       return 'Pairing information may be stale. Forget this device on both phones, then scan again.';

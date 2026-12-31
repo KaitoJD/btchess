@@ -251,8 +251,8 @@ class LobbyController extends StateNotifier<LobbyState> {
         }
 
       case BleConnectionStatus.disconnected:
-        // Host can briefly disconnect during peer pairing/bond transitions.
-        // Keep lobby open so the peer can complete pairing and reconnect.
+        // A peer can drop or fail before the host is ready. Keep the lobby
+        // open so it, or somebody else, can join again.
         if (state.isHost &&
             (state.status == LobbyStatus.creating ||
                 state.status == LobbyStatus.waitingForOpponent)) {

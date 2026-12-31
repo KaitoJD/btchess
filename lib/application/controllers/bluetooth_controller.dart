@@ -397,7 +397,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       } else {
         // Reports the error through the phase stream; does nothing if the
         // attempt has already failed with a more specific reason.
-        attempt.fail(e, reason: _safeSetupFailureReason(e));
+        attempt.fail(e, reason: _safeSetupFailureReason(attempt, e));
       }
 
       final cleanup = _disconnectAfterFailedJoin();
@@ -484,7 +484,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     final isCancelled = phase == BleSetupPhase.cancelled;
 
     if (isFailure && isHost) {
-      // The peripheral resumes advertising itself after a failed pairing. Keep
+      // The peripheral resumes advertising itself after a failed setup. Keep
       // the host in its waiting lobby rather than making it press Retry.
       state = state.copyWith(
         connectionStatus: BleConnectionStatus.disconnected,
@@ -508,17 +508,10 @@ class BluetoothController extends StateNotifier<BluetoothState> {
       return UserErrorFormatter.genericErrorMessage;
     }
 
-    final normalizedReason = reason.toLowerCase();
-    if (normalizedReason.contains('deadline') ||
-        normalizedReason.contains('timeout') ||
-        normalizedReason.contains('timed out')) {
-      return UserErrorFormatter.formatMessage('Pairing timed out');
-    }
-
     return UserErrorFormatter.formatMessage(reason);
   }
 
-  String _safeSetupFailureReason(Object error) {
+  String _safeSetupFailureReason(BleConnectionAttempt attempt, Object error) {
     final normalizedError = error.toString().toLowerCase();
     final isPairingIssue =
         normalizedError.contains('pair') || normalizedError.contains('bond');
@@ -531,7 +524,7 @@ class BluetoothController extends StateNotifier<BluetoothState> {
     }
     if (normalizedError.contains('timeout') ||
         normalizedError.contains('timed out')) {
-      return 'Pairing timed out';
+      return attempt.timeoutReason;
     }
     if (normalizedError.contains('disconnect')) {
       return 'Connection lost during setup';

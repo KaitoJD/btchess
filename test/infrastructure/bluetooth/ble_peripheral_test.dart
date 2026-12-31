@@ -26,6 +26,12 @@ void main() {
     await manager.dispose();
   });
 
+  void subscribe(String peer) => peripheral.emitSubscription(
+    peer,
+    BleConstants.stateNotifyCharacteristicUuid,
+    isSubscribed: true,
+  );
+
   test('does not expose a client until STATE_NOTIFY is subscribed', () async {
     final connected = <String>[];
     final phases = <BleSetupPhase>[];
@@ -116,12 +122,6 @@ void main() {
           ),
         );
 
-    void subscribe(String peer) => peripheral.emitSubscription(
-      peer,
-      BleConstants.stateNotifyCharacteristicUuid,
-      isSubscribed: true,
-    );
-
     setUp(() {
       connection = cm.ConnectionManager();
       transports = [];
@@ -162,6 +162,30 @@ void main() {
       expect(connection.isConnected, isTrue);
       expect(forwarded.map((m) => m.messageId), [1]);
     });
+
+    // Issue 54: on some phones the host's pairing request does nothing, so
+    // Android reports no bond at all or only that there is none.
+    for (final bonds in [
+      <BondState>[],
+      [BondState.none],
+    ]) {
+      test('connects phones that never pair (bond events: $bonds)', () async {
+        peripheral.emitConnection('peer-1', isConnected: true);
+        for (final bond in bonds) {
+          peripheral.emitBond('peer-1', bond);
+        }
+        await _settle();
+        subscribe('peer-1');
+        // Sent at once, before the host transport exists.
+        expect(sendHello('peer-1', 1)?.status, 0);
+        await _settle();
+
+        expect(errors, isEmpty);
+        expect(connection.isConnected, isTrue);
+        expect(manager.connectedClientId, 'peer-1');
+        expect(peripheral.advertising, isFalse);
+      });
+    }
 
     test('completes when the handshake arrives after readiness', () async {
       subscribe('peer-1');
@@ -229,41 +253,79 @@ void main() {
     });
   });
 
-  group('bond lost while the link is live', () {
-    // The order the Android plugin sends: link, subscription, then bond.
-    void loseBond(String peer) {
-      peripheral.emitConnection(peer, isConnected: false);
-      peripheral.emitSubscription(
-        peer,
-        BleConstants.stateNotifyCharacteristicUuid,
-        isSubscribed: false,
-      );
-      peripheral.emitBond(peer, BondState.none);
-    }
-
+  group('peer lifecycle without pairing', () {
     late List<BleSetupPhase> phases;
+    late List<String> connected;
     late List<String> disconnected;
 
-    setUp(() {
+    void observe(BlePeripheralManager manager) {
       phases = [];
+      connected = [];
       disconnected = [];
       manager.setupEvents.listen((event) => phases.add(event.phase));
+      manager.clientConnected.listen(connected.add);
       manager.clientDisconnected.listen(disconnected.add);
+    }
+
+    setUp(() => observe(manager));
+
+    test('bond changes never affect a ready peer', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      subscribe('peer-1');
+      await _flushEvents();
+      expect(phases.last, BleSetupPhase.ready);
+      phases.clear();
+
+      for (final bond in [
+        BondState.bonding,
+        BondState.none,
+        BondState.bonding,
+        BondState.bonded,
+        BondState.none,
+      ]) {
+        peripheral.emitBond('peer-1', bond);
+      }
+      // Repeated setup callbacks are just as harmless during a game.
+      peripheral.emitConnection('peer-1', isConnected: true);
+      subscribe('peer-1');
+      await _flushEvents();
+
+      expect(phases, isEmpty);
+      expect(disconnected, isEmpty);
+      expect(connected, ['peer-1']);
+      expect(manager.connectedClientId, 'peer-1');
     });
 
-    test('disconnects a ready peer once without a pairing phase', () async {
+    test('shows a pairing the system started, whatever its result', () async {
       peripheral.emitConnection('peer-1', isConnected: true);
-      peripheral.emitBond('peer-1', BondState.bonded);
+      peripheral.emitBond('peer-1', BondState.bonding);
+      peripheral.emitBond('peer-1', BondState.none);
+      subscribe('peer-1');
+      await _flushEvents();
+
+      expect(phases, [
+        BleSetupPhase.connecting,
+        BleSetupPhase.subscribing,
+        BleSetupPhase.pairing,
+        BleSetupPhase.subscribing,
+        BleSetupPhase.ready,
+      ]);
+    });
+
+    test('reports a real link loss of a ready peer once', () async {
+      peripheral.emitConnection('peer-1', isConnected: true);
+      subscribe('peer-1');
+      await _flushEvents();
+      phases.clear();
+
+      // The order the Android plugin sends.
+      peripheral.emitConnection('peer-1', isConnected: false);
       peripheral.emitSubscription(
         'peer-1',
         BleConstants.stateNotifyCharacteristicUuid,
-        isSubscribed: true,
+        isSubscribed: false,
       );
-      await _flushEvents();
-      expect(manager.hasConnectedClient, isTrue);
-      phases.clear();
-
-      loseBond('peer-1');
+      peripheral.emitBond('peer-1', BondState.none);
       await _flushEvents();
 
       expect(manager.hasConnectedClient, isFalse);
@@ -271,33 +333,80 @@ void main() {
       expect(phases, isEmpty);
     });
 
-    test('fails a peer that was pairing and accepts the next one', () async {
-      peripheral.emitConnection('peer-1', isConnected: true);
-      peripheral.emitBond('peer-1', BondState.bonding);
-      loseBond('peer-1');
-      await _flushEvents();
+    for (final next in ['peer-1', 'peer-2']) {
+      test('a peer that drops before ready is replaced by $next', () async {
+        final starts = peripheral.advertisingStarts;
+        peripheral.emitConnection('peer-1', isConnected: true);
+        peripheral.emitBond('peer-1', BondState.bonding);
+        peripheral.emitConnection('peer-1', isConnected: false);
+        await _flushEvents();
 
-      expect(phases.last, BleSetupPhase.failed);
-      expect(peripheral.advertising, isTrue);
-      expect(disconnected, isEmpty);
+        // Cancelled is shown as waiting for an opponent, without an error.
+        expect(phases.last, BleSetupPhase.cancelled);
+        expect(disconnected, isEmpty);
 
-      peripheral.emitConnection('peer-2', isConnected: true);
-      peripheral.emitSubscription(
-        'peer-2',
-        BleConstants.stateNotifyCharacteristicUuid,
-        isSubscribed: true,
-      );
-      expect(manager.connectedClientId, 'peer-2');
-    });
+        peripheral.emitConnection(next, isConnected: true);
+        subscribe(next);
+        await _flushEvents();
 
-    test('fails an already bonded peer that was not ready yet', () async {
-      peripheral.emitConnection('peer-1', isConnected: true);
-      peripheral.emitBond('peer-1', BondState.bonded);
-      loseBond('peer-1');
-      await _flushEvents();
+        expect(connected, [next]);
+        expect(peripheral.advertisingStarts, starts);
+      });
+    }
 
-      expect(phases.last, BleSetupPhase.failed);
-      expect(peripheral.advertising, isTrue);
+    group('setup deadline', () {
+      late BlePeripheralManager hurried;
+
+      setUp(() async {
+        hurried = BlePeripheralManager(
+          setupTimeout: const Duration(milliseconds: 150),
+        );
+        await hurried.initialize();
+        await hurried.startAdvertising('deadline-test');
+        observe(hurried);
+      });
+
+      tearDown(() => hurried.dispose());
+
+      Future<void> pause(int milliseconds) =>
+          Future<void>.delayed(Duration(milliseconds: milliseconds));
+
+      for (final (bond, reason) in [
+        (BondState.none, 'Connection setup timed out'),
+        (BondState.bonding, 'Pairing timed out'),
+      ]) {
+        test('frees the slot and reports "$reason"', () async {
+          final failed = hurried.setupEvents.firstWhere(
+            (event) => event.phase == BleSetupPhase.failed,
+          );
+          final starts = peripheral.advertisingStarts;
+          peripheral.emitConnection('peer-1', isConnected: true);
+          peripheral.emitBond('peer-1', bond);
+
+          expect((await failed).reason, reason);
+          await _settle();
+          expect(peripheral.advertisingStarts, starts + 1);
+
+          peripheral.emitConnection('peer-2', isConnected: true);
+          subscribe('peer-2');
+          expect(hurried.connectedClientId, 'peer-2');
+        });
+      }
+
+      test('of a released peer does not end the next attempt', () async {
+        peripheral.emitConnection('peer-1', isConnected: true);
+        await pause(90);
+        peripheral.emitConnection('peer-1', isConnected: false);
+        peripheral.emitConnection('peer-2', isConnected: true);
+        // Past the first deadline, before the second.
+        await pause(90);
+        expect(phases, isNot(contains(BleSetupPhase.failed)));
+
+        subscribe('peer-2');
+        await pause(150);
+        expect(hurried.connectedClientId, 'peer-2');
+        expect(phases.last, BleSetupPhase.ready);
+      });
     });
   });
 
@@ -318,40 +427,7 @@ void main() {
     peripheral.emitConnection('peer-1', isConnected: false);
     unsubscribe();
     await _flushEvents();
-    expect(phases.last, BleSetupPhase.awaitingReconnect);
-  });
-
-  test('keeps a pairing attempt alive across a bonding disconnect', () async {
-    final phases = <BleSetupPhase>[];
-    final phaseSub = manager.setupEvents.listen((event) {
-      phases.add(event.phase);
-    });
-
-    peripheral.emitConnection('peer-1', isConnected: true);
-    peripheral.emitBond('peer-1', BondState.bonding);
-    peripheral.emitConnection('peer-1', isConnected: false);
-    peripheral.emitBond('peer-1', BondState.bonded);
-    peripheral.emitConnection('peer-1', isConnected: true);
-    peripheral.emitSubscription(
-      'peer-1',
-      BleConstants.stateNotifyCharacteristicUuid,
-      isSubscribed: true,
-    );
-    await _flushEvents();
-
-    expect(manager.hasConnectedClient, isTrue);
-    expect(
-      phases,
-      containsAllInOrder(<BleSetupPhase>[
-        BleSetupPhase.connecting,
-        BleSetupPhase.pairing,
-        BleSetupPhase.awaitingReconnect,
-        BleSetupPhase.subscribing,
-        BleSetupPhase.ready,
-      ]),
-    );
-
-    await phaseSub.cancel();
+    expect(phases.last, BleSetupPhase.cancelled);
   });
 
   test(
@@ -399,6 +475,7 @@ Future<void> _settle() => Future<void>.delayed(const Duration(milliseconds: 50))
 
 class _FakePeripheral extends BlePeripheralInterface {
   bool advertising = false;
+  int advertisingStarts = 0;
   WriteRequestCallback? _writeRequest;
   BondStateCallback? _bondStateChange;
   CharacteristicSubscriptionChangeCallback? _subscriptionChange;
@@ -478,6 +555,7 @@ class _FakePeripheral extends BlePeripheralInterface {
     bool addManufacturerDataInScanResponse = false,
   }) async {
     advertising = true;
+    advertisingStarts++;
   }
 
   @override

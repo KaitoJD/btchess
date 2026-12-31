@@ -46,7 +46,9 @@
 
 > [!tip]
 >
-> __For the smoothest Bluetooth experience, pair your opponent's device in system Bluetooth settings before starting a match.__
+> __You don't need to pair your devices to play over Bluetooth.__ If your phone still shows a pairing request, accept it on both devices. If two phones that were paired before can no longer connect, choose "Forget this device" in the Bluetooth settings of both and join again.
+>
+> Bluetooth games are not encrypted unless the two phones happen to be paired.
 
 ## 📬 Feedback & Support
 

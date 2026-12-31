@@ -57,12 +57,12 @@ void main() {
       expect(message, 'Bluetooth is turned off');
     });
 
-    test('maps device not found wording to pairing retry message', () {
+    test('maps device not found wording to a retry message', () {
       final message = UserErrorFormatter.formatMessage(
         'PlatformException(Exception, java.lang.Exception: Device not found, null)',
       );
 
-      expect(message, 'Device temporarily unavailable while pairing. Retrying...');
+      expect(message, 'Device temporarily unavailable. Retrying...');
     });
 
     test('maps bond/pair wording to pairing in-progress message', () {
@@ -90,6 +90,17 @@ void main() {
       );
 
       expect(message, 'Bluetooth pairing timed out. Please retry.');
+    });
+
+    test('does not blame pairing for a setup timeout', () {
+      const expected =
+          'Connection setup timed out. Keep both devices nearby and retry.';
+
+      expect(
+        UserErrorFormatter.formatMessage('Connection setup timed out'),
+        expected,
+      );
+      expect(UserErrorFormatter.formatMessage(expected), expected);
     });
 
     test('keeps the unreachable device message', () {
@@ -126,7 +137,7 @@ void main() {
       final hint = UserErrorFormatter.fixHintForMessage('Device not found');
 
       expect(hint, isNotNull);
-      expect(hint, contains('pairing'));
+      expect(hint, contains('nearby'));
     });
   });
 }
