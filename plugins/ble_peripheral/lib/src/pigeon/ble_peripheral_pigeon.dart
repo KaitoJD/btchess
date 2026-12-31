@@ -113,6 +113,10 @@ class BlePeripheralPigeon extends BlePeripheralInterface {
   @override
   Future<void> stopAdvertising() => _channel.stopAdvertising();
 
+  /// End the session with the connected central
+  @override
+  Future<void> disconnectPeer() => _channel.disconnectPeer();
+
   /// Get the callback when advertising is started or stopped
   @override
   void setAdvertisingStatusUpdateCallback(

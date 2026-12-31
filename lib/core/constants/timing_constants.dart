@@ -25,6 +25,9 @@ abstract class TimingConstants {
   static const int connectionRecoveryBudgetMs = 30000;
   static const int connectionRetryDelayMs = 1200;
   static const int handshakeTimeoutMs = 45000;
+  // Both together bound how long leaving waits for the opponent to be told.
+  static const int leaveSendTimeoutMs = 400;
+  static const int leaveFlushDelayMs = 200;
   static const int peripheralInitSettleDelayMs = 250;
   static const int peripheralServiceAddTimeoutMs = 6000;
   static const int peripheralServiceAddRetryDelayMs = 600;

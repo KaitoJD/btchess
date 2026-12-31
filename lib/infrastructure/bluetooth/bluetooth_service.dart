@@ -633,6 +633,9 @@ class BluetoothService {
       Future<T> operation, {
       DateTime? secondaryDeadline,
     }) async {
+      // It has already started. If the checks below throw first, nobody would
+      // handle its error.
+      operation.ignore();
       ensureAttemptActive();
       final deadline = boundedDeadline(secondaryDeadline);
       final remaining = deadline.difference(DateTime.now());

@@ -144,6 +144,13 @@ abstract class UserErrorFormatter {
         lower == 'bluetooth permission is required') {
       return 'Bluetooth permissions not granted';
     }
+    if (lower.contains('opponent left')) {
+      return 'Your opponent left the game.';
+    }
+    if (lower.contains('advertising failed') ||
+        lower.contains('could not make this game visible')) {
+      return 'Could not make this game visible to nearby devices. Please retry.';
+    }
     if (lower.contains('could not reach the other device')) {
       return 'Could not reach the other device. Keep both devices nearby and retry.';
     }

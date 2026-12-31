@@ -87,6 +87,11 @@ class BlePeripheral {
   /// Stop advertising
   static Future<void> stopAdvertising() => _platform.stopAdvertising();
 
+  /// Ends the session with the connected central, if any. Android then refuses
+  /// its requests even if the link itself stays up. Apple platforms cannot
+  /// disconnect a central, so this does nothing there.
+  static Future<void> disconnectPeer() => _platform.disconnectPeer();
+
   /// Get the callback when advertising is started or stopped
   static void setAdvertisingStatusUpdateCallback(
           AdvertisementStatusUpdateCallback callback) =>

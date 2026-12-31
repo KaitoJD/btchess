@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:btchess/application/controllers/bluetooth_controller.dart';
 import 'package:btchess/application/controllers/game_controller.dart';
@@ -8,6 +9,9 @@ import 'package:btchess/application/states/lobby_state.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
 import 'package:btchess/core/errors/ble_exception.dart';
 import 'package:btchess/core/utils/user_error_formatter.dart';
+import 'package:btchess/domain/enums/game_end_reason.dart';
+import 'package:btchess/domain/enums/winner.dart';
+import 'package:btchess/domain/models/piece.dart';
 import 'package:btchess/domain/services/chess_service.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_setup.dart';
 import 'package:btchess/infrastructure/bluetooth/bluetooth_service.dart';
@@ -682,6 +686,83 @@ void main() {
         );
       });
 
+      void receive(BleMessage message) =>
+          link.receive(const MessageCodec().encode(message));
+
+      const hostLeaves = GameEndMessage(
+        messageId: 50,
+        reason: 0x09,
+        winner: 0x01,
+      );
+
+      Future<void> startGame() async {
+        await join();
+        receive(const GameStartMessage(messageId: 7));
+        await settle();
+        expect(lobby.state.status, LobbyStatus.inGame);
+        // The guest plays white, because the fake host chose black.
+        expect(gameController.state!.whitePlayer.isLocal, isTrue);
+      }
+
+      Iterable<GameEndMessage> goodbyes() =>
+          link.written.map(const MessageCodec().decode).whereType();
+
+      test('leaving a lobby says goodbye, then drops the link', () async {
+        await join();
+        await settle();
+        expect(lobby.state.status, LobbyStatus.ready);
+
+        await Future.wait([lobby.leaveLobby(), lobby.leaveLobby()]);
+
+        expect(goodbyes().single.reason, 0x09);
+        expect(goodbyes().single.winner, 0x00);
+        verify(() => link.device.disconnect()).called(1);
+        expect(lobby.state.status, LobbyStatus.idle);
+      });
+
+      test('leaving a game names the host as the winner', () async {
+        await startGame();
+        await lobby.leaveLobby();
+
+        expect(goodbyes().single.winner, 0x02);
+        verify(() => link.device.disconnect()).called(1);
+      });
+
+      test('a host that leaves the lobby makes the guest hang up', () async {
+        await join();
+        await settle();
+        receive(hostLeaves);
+        await settle();
+
+        expect(lobby.state.status, LobbyStatus.error);
+        expect(lobby.state.lastError, 'Your opponent left the game.');
+        expect(goodbyes(), isEmpty);
+        verify(() => link.device.disconnect()).called(1);
+      });
+
+      test('a host that leaves a game loses it', () async {
+        await startGame();
+        receive(hostLeaves);
+        await settle();
+
+        final result = gameController.state!.result!;
+        expect(result.reason, GameEndReason.disconnect);
+        expect(result.winner, Winner.white);
+        expect(manager.state, cm.ConnectionState.disconnected);
+        verify(() => link.device.disconnect()).called(1);
+      });
+
+      test('a host that leaves a finished game changes no result', () async {
+        await startGame();
+        gameController.resign(PieceColor.white);
+        final result = gameController.state!.result;
+        receive(hostLeaves);
+        await settle();
+
+        expect(gameController.state!.result, result);
+        verify(() => link.device.disconnect()).called(1);
+      });
+
       test('leaving while a retry waits does not connect', () async {
         final (joining, release) = await failWithSlowCleanup();
         lobby.reset();
@@ -801,6 +882,9 @@ class _FakeDevice {
   late void Function() onHandshake;
   int handshakes = 0;
   final _incoming = StreamController<List<int>>.broadcast();
+  final List<Uint8List> written = [];
+
+  void receive(List<int> bytes) => _incoming.add(bytes);
 
   void replyToHandshake({int version = BleConstants.protocolVersion}) =>
       _incoming.add(
@@ -847,7 +931,13 @@ class _FakeDevice {
             ? _incoming.stream
             : const Stream.empty(),
       );
-      when(() => characteristic.write(any())).thenAnswer((_) async {
+      when(() => characteristic.write(any())).thenAnswer((call) async {
+        final bytes = call.positionalArguments.first as List<int>;
+        written.add(Uint8List.fromList(bytes));
+        // Later messages are not handshakes.
+        if (const MessageCodec().decode(written.last) is! HandshakeMessage) {
+          return;
+        }
         handshakes++;
         onHandshake();
       });

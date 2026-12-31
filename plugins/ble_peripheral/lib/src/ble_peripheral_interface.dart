@@ -41,6 +41,11 @@ abstract class BlePeripheralInterface {
 
   Future<void> stopAdvertising();
 
+  /// Ends the session with the connected central, if any.
+  Future<void> disconnectPeer() {
+    throw UnimplementedError();
+  }
+
   /// Callback handlers
   void setAdvertisingStatusUpdateCallback(
       AdvertisementStatusUpdateCallback callback) {

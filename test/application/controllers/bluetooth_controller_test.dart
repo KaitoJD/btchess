@@ -68,6 +68,9 @@ void main() {
     when(
       () => mockBluetoothService.isBluetoothOn,
     ).thenAnswer((_) async => true);
+    when(
+      () => mockBluetoothService.adapterState,
+    ).thenAnswer((_) => const Stream<BluetoothAdapterState>.empty());
     when(() => mockConnectionManager.dispose()).thenAnswer((_) async {});
     when(
       () => mockBluetoothService.peripheralManager,
@@ -78,6 +81,9 @@ void main() {
     when(
       () => mockPeripheralManager.setupEvents,
     ).thenAnswer((_) => hostSetupEventController.stream);
+    when(
+      () => mockPeripheralManager.advertisingFailures,
+    ).thenAnswer((_) => const Stream<String>.empty());
 
     hasPermission = true;
     requestGranted = true;

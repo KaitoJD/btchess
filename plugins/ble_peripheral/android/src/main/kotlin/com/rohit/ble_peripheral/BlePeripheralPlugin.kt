@@ -145,6 +145,11 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         if (advertisingRequested || advertisingStartPending || isAdvertising == true) {
             return
         }
+        // Null while Bluetooth is turning off. Fail now rather than wait for a
+        // start callback that never comes.
+        val advertiser = bluetoothManager?.adapter?.bluetoothLeAdvertiser
+            ?: throw IllegalStateException("Bluetooth LE advertising is unavailable")
+        bluetoothLeAdvertiser = advertiser
         // A new advertisement looks for a new opponent. Release a peer left
         // over from an earlier lobby, or it would keep the only slot.
         peerSessions.clear()?.let { peer ->
@@ -187,7 +192,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
             }
             services.forEach { advertiseDataBuilder.addServiceUuid(ParcelUuid.fromString(it)) }
 
-            bluetoothLeAdvertiser?.startAdvertising(
+            advertiser.startAdvertising(
                 advertiseSettings,
                 advertiseDataBuilder.build(),
                 scanResponseBuilder.build(),
@@ -212,14 +217,50 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         }
 
         runOnMain {
+            isAdvertising = false
             try {
                 callback?.let { bluetoothLeAdvertiser?.stopAdvertising(it) }
-                isAdvertising = false
-                emitAdvertisingStatus(advertising = false, error = null)
             } catch (exception: IllegalStateException) {
                 Log.w(TAG, "Unable to stop advertising because Bluetooth is unavailable")
             }
+            emitAdvertisingStatus(advertising = false, error = null)
         }
+    }
+
+    /**
+     * Ends the session with the current peer. Android may keep a link that the
+     * central opened even after cancelConnection(). Its requests are refused
+     * from now on, so the other app notices the missing answers and hangs up.
+     *
+     * Do not hold the link with BluetoothGattServer.connect() first: for a
+     * dual-mode device that can open a Classic connection instead.
+     */
+    override fun disconnectPeer() {
+        val peer = peerSessions.clear() ?: return
+        removeConnectedDevice(peer.address)?.let { gattServer?.cancelConnection(it) }
+        logPeer("Released peer", peer)
+    }
+
+    /** All links and the GATT server registration are gone once Bluetooth is off. */
+    private fun handleBluetoothOff() {
+        advertisingRequested = false
+        advertisingStartPending = false
+        advertisingGeneration++
+        activeAdvertiseCallback = null
+        bluetoothLeAdvertiser = null
+        isAdvertising = false
+        val peer = peerSessions.reset()
+        synchronized(bluetoothDevicesMap) { bluetoothDevicesMap.clear() }
+        try {
+            gattServer?.close()
+        } catch (exception: RuntimeException) {
+            Log.w(TAG, "Unable to close the GATT server because Bluetooth is off")
+        }
+        // initialize() opens a new one.
+        gattServer = null
+
+        emitBleState(enabled = false)
+        peer?.let { emitLinkLost(it.address, null, it.subscriptions) }
     }
 
     override fun updateCharacteristic(
@@ -349,10 +390,12 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
     }
 
     /**
-     * Returns the session generation for a GATT request, first opening a
-     * session if the request comes from a link that predates advertising.
+     * Returns the session generation for a subscription request, first opening
+     * a session if it comes from a link that predates advertising. Other
+     * requests never open one: a former opponent whose link stayed up may still
+     * be sending pings, and must not take the slot of a new lobby.
      */
-    private fun generationForRequest(device: BluetoothDevice): Long? {
+    private fun generationForSubscription(device: BluetoothDevice): Long? {
         peerSessions.currentGenerationIfConnected(device.address)?.let { return it }
         val update = peerSessions.claimIgnoredLink(
             address = device.address,
@@ -597,7 +640,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     offset,
                     value,
                 )
-                val generation = generationForRequest(device)
+                val generation = peerSessions.currentGenerationIfConnected(device.address)
                 if (generation == null) {
                     if (responseNeeded) {
                         gattServer?.sendResponse(
@@ -697,7 +740,14 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                     value,
                 )
                 val peer = device ?: return
-                val generation = generationForRequest(peer)
+                val requestsSubscription =
+                    descriptor.uuid.toString().lowercase() == descriptorCCUUID &&
+                            !BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE.contentEquals(value)
+                val generation = if (requestsSubscription) {
+                    generationForSubscription(peer)
+                } else {
+                    peerSessions.currentGenerationIfConnected(peer.address)
+                }
                 runOnMain {
                     if (generation == null ||
                         !peerSessions.isCurrentConnected(peer.address, generation)
@@ -804,7 +854,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
         gattServer?.close()
         gattServer = null
         synchronized(bluetoothDevicesMap) { bluetoothDevicesMap.clear() }
-        peerSessions.clear()
+        peerSessions.reset()
         isAdvertising = false
         activity = null
         bleCallback = null
@@ -845,7 +895,7 @@ class BlePeripheralPlugin : FlutterPlugin, BlePeripheralChannel, ActivityAware {
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
                     if (!intent.hasExtra(BluetoothAdapter.EXTRA_STATE)) return
                     when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
-                        BluetoothAdapter.STATE_OFF -> emitBleState(enabled = false)
+                        BluetoothAdapter.STATE_OFF -> handleBluetoothOff()
                         BluetoothAdapter.STATE_ON -> emitBleState(enabled = true)
                     }
                 }

@@ -327,6 +327,7 @@ protocol BlePeripheralChannel {
   func isAdvertising() throws -> Bool?
   func isSupported() throws -> Bool
   func stopAdvertising() throws
+  func disconnectPeer() throws
   func askBlePermission() throws -> Bool
   func addService(service: BleService) throws
   func removeService(serviceId: String) throws
@@ -393,6 +394,19 @@ class BlePeripheralChannelSetup {
       }
     } else {
       stopAdvertisingChannel.setMessageHandler(nil)
+    }
+    let disconnectPeerChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.ble_peripheral.BlePeripheralChannel.disconnectPeer\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
+    if let api = api {
+      disconnectPeerChannel.setMessageHandler { _, reply in
+        do {
+          try api.disconnectPeer()
+          reply(wrapResult(nil))
+        } catch {
+          reply(wrapError(error))
+        }
+      }
+    } else {
+      disconnectPeerChannel.setMessageHandler(nil)
     }
     let askBlePermissionChannel = FlutterBasicMessageChannel(name: "dev.flutter.pigeon.ble_peripheral.BlePeripheralChannel.askBlePermission\(channelSuffix)", binaryMessenger: binaryMessenger, codec: codec)
     if let api = api {

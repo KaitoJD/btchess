@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:btchess/core/errors/ble_exception.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:btchess/core/constants/ble_constants.dart';
+import 'package:btchess/core/constants/timing_constants.dart';
 import 'package:btchess/infrastructure/bluetooth/ble_transport.dart';
 import 'package:btchess/infrastructure/bluetooth/connection_manager.dart';
 import 'package:btchess/infrastructure/bluetooth/message_models.dart';
@@ -13,6 +14,7 @@ class _FakeHostTransport implements BleTransport {
   final List<MoveMessage> sentMoves = <MoveMessage>[];
   final List<BleMessage> sentControl = <BleMessage>[];
   final List<BleMessage> sentStateNotifications = <BleMessage>[];
+  Future<void> Function() onStateNotification = () async {};
 
   @override
   Stream<BleMessage> get messages => _messages.stream;
@@ -40,6 +42,7 @@ class _FakeHostTransport implements BleTransport {
   @override
   Future<void> sendStateNotification(BleMessage message) async {
     sentStateNotifications.add(message);
+    await onStateNotification();
   }
 
   @override
@@ -54,6 +57,8 @@ class _FakeClientTransport implements BleTransport {
   _FakeClientTransport({required this.respondImmediately});
 
   final bool respondImmediately;
+  final List<BleMessage> sentControl = <BleMessage>[];
+  int disconnects = 0;
   final StreamController<BleMessage> _messages =
       StreamController<BleMessage>.broadcast();
 
@@ -66,6 +71,8 @@ class _FakeClientTransport implements BleTransport {
   @override
   String get deviceName => 'FakeClient';
 
+  void fail() => _messages.addError(StateError('link lost'));
+
   void emit(BleMessage message) {
     _messages.add(message);
   }
@@ -75,6 +82,7 @@ class _FakeClientTransport implements BleTransport {
 
   @override
   Future<void> sendControl(BleMessage message) async {
+    sentControl.add(message);
     if (respondImmediately && message is HandshakeMessage) {
       // Emulate a host that responds as soon as it receives the client handshake.
       emit(
@@ -93,6 +101,7 @@ class _FakeClientTransport implements BleTransport {
 
   @override
   Future<void> disconnect() async {
+    disconnects++;
     if (!_messages.isClosed) {
       await _messages.close();
     }
@@ -328,4 +337,133 @@ void main() {
       await sharedManager.disconnect();
     },
   );
+
+  group('leaving', () {
+    test('a host announces it as a state notification', () async {
+      await connectHost();
+
+      await manager.sendLeave(0x02);
+
+      final sent = transport.sentStateNotifications.whereType<GameEndMessage>();
+      expect(sent.single.reason, 0x09);
+      expect(sent.single.winner, 0x02);
+    });
+
+    test('a client announces it on the control characteristic', () async {
+      final client = ConnectionManager();
+      final clientTransport = _FakeClientTransport(respondImmediately: true);
+      await client.setupConnection(clientTransport);
+
+      await client.sendLeave(0x01);
+
+      final sent = clientTransport.sentControl.whereType<GameEndMessage>();
+      expect(sent.single.reason, 0x09);
+      expect(sent.single.winner, 0x01);
+      await client.disconnect();
+    });
+
+    test('gives up quickly when the link is stuck or failing', () async {
+      await connectHost();
+      for (final send in <Future<void> Function()>[
+        () => Completer<void>().future,
+        () async => throw StateError('gone'),
+      ]) {
+        transport.onStateNotification = send;
+        final elapsed = Stopwatch()..start();
+        await manager.sendLeave(0x01);
+        expect(elapsed.elapsedMilliseconds, lessThan(700));
+      }
+    });
+
+    test('sends nothing without a connection', () async {
+      await manager.sendLeave(0x01);
+      expect(transport.sentStateNotifications, isEmpty);
+    });
+  });
+
+  group('ping timer', () {
+    late DateTime now;
+    late ConnectionManager client;
+    late List<_ManualTimer> timers;
+
+    setUp(() {
+      now = DateTime(2026);
+      client = ConnectionManager(now: () => now);
+      timers = [];
+    });
+
+    // Periodic timers created by [connect] only fire when a test says so.
+    Future<void> connect(_FakeClientTransport transport) => runZoned(
+      () => client.setupConnection(transport),
+      zoneSpecification: ZoneSpecification(
+        createPeriodicTimer: (_, _, _, _, callback) {
+          final timer = _ManualTimer(callback);
+          timers.add(timer);
+          return timer;
+        },
+      ),
+    );
+
+    Iterable<_ManualTimer> active() => timers.where((timer) => timer.isActive);
+
+    test('only one runs after a second setup', () async {
+      await connect(_FakeClientTransport(respondImmediately: true));
+      final second = _FakeClientTransport(respondImmediately: true);
+      await connect(second);
+
+      expect(timers, hasLength(2));
+      active().single.fire();
+      expect(second.sentControl.whereType<PingMessage>(), hasLength(1));
+
+      await client.disconnect();
+      expect(active(), isEmpty);
+    });
+
+    test('stops when the transport fails', () async {
+      final transport = _FakeClientTransport(respondImmediately: true);
+      await connect(transport);
+      expect(active(), hasLength(1));
+
+      transport.fail();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(client.state, ConnectionState.error);
+      expect(active(), isEmpty);
+    });
+
+    test('a silent opponent makes this side drop the link', () async {
+      final transport = _FakeClientTransport(respondImmediately: true);
+      await connect(transport);
+
+      now = now.add(
+        const Duration(milliseconds: TimingConstants.disconnectTimeoutMs + 1),
+      );
+      active().single.fire();
+      await Future<void>.delayed(Duration.zero);
+
+      expect(client.state, ConnectionState.disconnected);
+      expect(transport.disconnects, 1);
+      expect(active(), isEmpty);
+    });
+  });
+}
+
+class _ManualTimer implements Timer {
+  _ManualTimer(this._callback);
+
+  final void Function(Timer) _callback;
+
+  @override
+  bool isActive = true;
+
+  @override
+  int tick = 0;
+
+  void fire() {
+    tick++;
+    _callback(this);
+  }
+
+  @override
+  void cancel() => isActive = false;
 }

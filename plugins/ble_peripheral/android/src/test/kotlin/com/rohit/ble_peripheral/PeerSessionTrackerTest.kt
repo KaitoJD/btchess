@@ -122,6 +122,43 @@ internal class PeerSessionTrackerTest {
     }
 
     @Test
+    fun aReleasedReadyPeerIsIgnoredUntilANewAdvertisementWantsIt() {
+        val old = connect("peer-a").snapshot!!
+        subscribe("peer-a")
+        assertNotNull(tracker.clear())
+        assertNull(tracker.clear())
+
+        // The link stayed up, but its requests are refused now.
+        assertFalse(tracker.isCurrentConnected("peer-a", old.generation))
+        assertNull(tracker.currentGenerationIfConnected("peer-a"))
+        assertNull(tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = false))
+
+        val claimed = tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = true)
+        assertFalse(claimed!!.snapshot!!.isReadyFor("state-notify"))
+        assertTrue(subscribe("peer-a").snapshot!!.isReadyFor("state-notify"))
+    }
+
+    @Test
+    fun aReleasedPeerThatDisconnectsCannotBeClaimed() {
+        connect("peer-a")
+        tracker.clear()
+        assertNull(tracker.onLinkDisconnected("peer-a"))
+        assertNull(tracker.claimIgnoredLink("peer-a", PeerBondState.NONE, acceptNewPeer = true))
+    }
+
+    @Test
+    fun resetForgetsReleasedAndIgnoredLinks() {
+        connect("peer-a")
+        connect("peer-b")
+        assertEquals("peer-a", tracker.reset()!!.address)
+        assertNull(tracker.reset())
+        listOf("peer-a", "peer-b").forEach {
+            assertNull(tracker.claimIgnoredLink(it, PeerBondState.NONE, acceptNewPeer = true))
+        }
+        assertTrue(connect("peer-c").accepted)
+    }
+
+    @Test
     fun controlOnlySubscriptionDoesNotPreserveAStoppedAttempt() {
         connect("peer-a", PeerBondState.BONDED)
         tracker.onSubscriptionChanged("peer-a", "control-notify", true)
